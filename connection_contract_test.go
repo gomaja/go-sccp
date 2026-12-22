@@ -8,10 +8,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/gomaja/go-sccp/params"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/gomaja/go-sccp/params"
 )
 
 // ITU-T Q.714 (05/01) Table B.2: unassigned RLSD is answered using received references.
@@ -35,7 +36,7 @@ func TestConnectionReturnedCRDoesNotAliasSection(t *testing.T) {
 	s, _ := coTestStack(t, StackConfig{})
 	address := params.NewPointCodeAddress(2, 6)
 	address.RouteOnSSN = false
-	address.GlobalTitle = &params.GlobalTitle{Indicator: params.GTITTOnly, AddressInformation: []byte{0x21}}
+	address.GlobalTitle = &params.GlobalTitle{Indicator: params.GTITTNPESNAI, AddressInformation: []byte{0x21}}
 	ref, r, err := s.Connect(ConnectRequest{CalledPartyAddress: address})
 	if err != nil {
 		t.Fatal(err)

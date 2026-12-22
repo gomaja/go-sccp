@@ -79,6 +79,130 @@ func TestRoutingOrigination(t *testing.T) {
 	}
 }
 
+// ITU-T Q.713 (03/01) §§3.4.1, 3.4.2.3.4 and Q.714 (05/01) §2.7.2.
+func TestOriginatingAddressNetwork(t *testing.T) {
+	ssn := params.NewSSNAddress(6)
+	national := ssn
+	national.NationalUse = true
+	gt := func(indicator params.GlobalTitleIndicator) params.PartyAddress {
+		return params.NewGlobalTitleAddress(&params.GlobalTitle{Indicator: indicator, AddressInformation: []byte{0x21}}, 6)
+	}
+	onSSN := gt(params.GTINAIOnly)
+	onSSN.RouteOnSSN = true
+	unknown := gt(params.GTITTNPESNAI)
+	unknown.SSN = 0
+	missing := unknown
+	missing.HasSSN = false
+	for _, ni := range []pointcode.NetworkIndicator{pointcode.NIInternational, pointcode.NIInternationalSpare, pointcode.NINational, pointcode.NINationalReserved} {
+		international := ni == pointcode.NIInternational || ni == pointcode.NIInternationalSpare
+		for _, tc := range []struct {
+			name            string
+			called, calling params.PartyAddress
+			nationalOnly    bool
+		}{
+			{"called bit 8", national, ssn, true},
+			{"calling bit 8", ssn, national, true},
+			{"GTI 1", ssn, gt(params.GTINAIOnly), true},
+			{"GTI 2", ssn, gt(params.GTITTOnly), true},
+			{"GTI 3", ssn, gt(params.GTITTNPES), true},
+			{"GTI 4", ssn, gt(params.GTITTNPESNAI), false},
+			{"calling GTI 1 on SSN", ssn, onSSN, true},
+			{"called GTI 1 on SSN", onSSN, ssn, true},
+			{"called GTI 1", gt(params.GTINAIOnly), ssn, true},
+			{"called GTI 4 without SSN", missing, ssn, true},
+			{"calling GTI 4 without SSN", ssn, missing, true},
+			{"called GTI 4 unknown SSN", unknown, ssn, false},
+			{"calling GTI 4 unknown SSN", ssn, unknown, false},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", ni, tc.name), func(t *testing.T) {
+				s, _ := coTestStack(t, StackConfig{NetworkIndicator: ni})
+				check := func(res Result, err error) {
+					t.Helper()
+					if international && tc.nationalOnly {
+						if !errors.Is(err, ErrInvalidRequest) || len(res.Transfers) != 0 || s.nextSLS != 0 || s.conn.active != 0 {
+							t.Fatalf("invalid address accepted or state allocated: %+v, %v", res, err)
+						}
+					} else if err != nil || len(res.Transfers) != 1 {
+						t.Fatalf("valid address refused: %+v, %v", res, err)
+					}
+				}
+				check(s.Unitdata(UnitdataRequest{CalledPartyAddress: tc.called, CallingPartyAddress: tc.calling, DPC: 2, Data: []byte{1}}))
+				_, res, err := s.Connect(ConnectRequest{CalledPartyAddress: tc.called, CallingPartyAddress: &tc.calling, DPC: 2})
+				check(res, err)
+			})
+		}
+	}
+}
+
+func TestNationalSegmentedCallingAddress(t *testing.T) {
+	s, _ := coTestStack(t, StackConfig{NetworkIndicator: pointcode.NINational, UseLUDT: true})
+	gt, err := params.NewGlobalTitle3(0, params.NPISDNTelephony, "1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calling := params.NewGlobalTitleAddress(gt, 6)
+	calling.NationalUse = true
+	req := UnitdataRequest{CalledPartyAddress: params.NewPointCodeAddress(2, 8), CallingPartyAddress: calling,
+		Data: make([]byte, 400), ReturnOnError: true, MaxMessageSize: 268}
+	out, err := s.Unitdata(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coTestCounts(t, out, 2, 0, 0)
+	for _, tr := range out.Transfers {
+		m, err := ParseMessage(tr.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x, ok := m.(*XUDT)
+		if !ok || tr.NI != pointcode.NINational || !bytes.Equal(must(x.CallingPartyAddress.MarshalBinary()), must(calling.MarshalBinary())) {
+			t.Fatalf("national address changed: %+v", tr)
+		}
+	}
+}
+
+func TestRespondingAddressUsesIncomingNetwork(t *testing.T) {
+	for _, networks := range []struct{ local, incoming pointcode.NetworkIndicator }{
+		{pointcode.NINational, pointcode.NIInternational},
+		{pointcode.NINational, pointcode.NIInternationalSpare},
+		{pointcode.NIInternational, pointcode.NINational},
+		{pointcode.NIInternational, pointcode.NINationalReserved},
+	} {
+		s, _ := coTestStack(t, StackConfig{NetworkIndicator: networks.local})
+		ni := networks.incoming
+		in := coTestReceive(t, s, RoutingLabel{OPC: 2, DPC: 1, NI: ni}, &CR{
+			SourceLocalReference: 42, ProtocolClass: params.ProtocolClass{Class: 2}, CalledPartyAddress: params.NewSSNAddress(6),
+		})
+		coTestCounts(t, in, 0, 1, 0)
+		ref := in.Indications[0].(*ConnectIndication).LocalReference
+		addr := params.NewGlobalTitleAddress(&params.GlobalTitle{Indicator: params.GTITTNPES, AddressInformation: []byte{0x21}}, 6)
+		if ni == pointcode.NIInternational || ni == pointcode.NIInternationalSpare {
+			onSSN := addr
+			onSSN.RouteOnSSN = true
+			missing := params.PartyAddress{GlobalTitle: &params.GlobalTitle{Indicator: params.GTITTNPESNAI, AddressInformation: []byte{0x21}}}
+			for _, bad := range []params.PartyAddress{addr, onSSN, missing, {RouteOnSSN: true, HasSSN: true, SSN: 6, NationalUse: true}} {
+				res, err := s.Accept(ref, ConnectResponse{RespondingAddress: &bad})
+				if !errors.Is(err, ErrInvalidRequest) {
+					t.Fatalf("responding address %+v: %v", bad, err)
+				}
+				coTestCounts(t, res, 0, 0, 0)
+				coTestState(t, s, ref, ConnectionIncomingPending)
+			}
+			addr.GlobalTitle.Indicator = params.GTITTNPESNAI
+		} else {
+			addr.NationalUse = true
+		}
+		res, err := s.Accept(ref, ConnectResponse{RespondingAddress: &addr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		coTestCounts(t, res, 1, 0, 0)
+		if res.Transfers[0].NI != ni {
+			t.Fatalf("CC network = %v, want %v", res.Transfers[0].NI, ni)
+		}
+	}
+}
+
 func TestTransferRoutingBounds(t *testing.T) {
 	gt, err := params.NewGlobalTitle1(params.NAIInternationalNumber, "1234")
 	if err != nil {

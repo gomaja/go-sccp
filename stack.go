@@ -247,6 +247,9 @@ type StackConfig struct {
 	// answers a received message in the network it came from. A node
 	// originating in several networks runs one Stack per network, each with
 	// its point code there (ITU-T Q.711 (03/01) §6.1.1.2.2).
+	// International addresses must clear the national-use bit, include an
+	// SSN and use GTI 4 for any global title (Q.713 (03/01) §§3.4.1,
+	// 3.4.2.3.4, Annex B.2 and Q.714 (05/01) §2.7.2).
 	NetworkIndicator pointcode.NetworkIndicator
 
 	// MaxMessageSize is the largest SCCP message the stack sends, in octets,
@@ -327,7 +330,8 @@ type StackConfig struct {
 	Connection ConnectionConfig
 
 	// Now is the clock. Nil selects time.Now. It is called without the stack
-	// locked, possibly from several goroutines at once.
+	// locked, possibly from several goroutines at once. Events use the
+	// latest sample seen so far in the order they acquire the lock.
 	Now func() time.Time
 }
 
@@ -345,8 +349,9 @@ type Stack struct {
 
 	subsystems map[uint8]bool // registered subsystems and their availability
 
-	timers timerHeap
-	wake   chan struct{}
+	lastEvent time.Time
+	timers    timerHeap
+	wake      chan struct{}
 
 	nextSLS uint8
 
@@ -354,6 +359,7 @@ type Stack struct {
 	nextSegmentationReference uint32
 	frozenSegmentation        map[uint32]time.Time
 	frozenSegmentationOrder   []frozenReference
+	frozenSegmentationHead    int
 
 	// reassembly: processes in progress and records of failed messages. A
 	// slot holds a process, then the record of its message if it fails; the
@@ -490,8 +496,7 @@ func (s *Stack) HandleTransfer(ind TransferIndication) Result {
 		}
 	}
 
-	now := s.cfg.Now()
-	s.mu.Lock()
+	now := s.lockEvent()
 	defer s.mu.Unlock()
 	var res Result
 	s.expire(now, &res)
@@ -551,8 +556,7 @@ func calledAddress(m Message) (params.PartyAddress, bool) {
 // HandleTimeout runs the timers that are due.
 // A reassembly expiry discard carries the first segment's identity.
 func (s *Stack) HandleTimeout() Result {
-	now := s.cfg.Now()
-	s.mu.Lock()
+	now := s.lockEvent()
 	defer s.mu.Unlock()
 	var res Result
 	s.expire(now, &res)
@@ -698,6 +702,20 @@ func (s *Stack) stop(t *timer) {
 		return
 	}
 	heap.Remove(&s.timers, t.index)
+}
+
+// lockEvent samples the clock before taking the mutex. A concurrent event
+// may already have used a later sample. Keep time nondecreasing so restarting
+// T(ias) or T(iar) (Q.714 (05/01) §3.4) cannot shorten the previous deadline
+// and frozen segmentation references stay in expiry order.
+func (s *Stack) lockEvent() time.Time {
+	now := s.cfg.Now()
+	s.mu.Lock()
+	if now.Before(s.lastEvent) {
+		return s.lastEvent
+	}
+	s.lastEvent = now
+	return now
 }
 
 // expire fires every timer due at now, in deadline order.

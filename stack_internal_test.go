@@ -7,6 +7,7 @@ package sccp
 import (
 	"math/rand"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -63,6 +64,35 @@ func TestTimerHeap(t *testing.T) {
 	}
 }
 
+// Each allocation expires one reference while the rest stay frozen.
+func BenchmarkStaggeredReferenceExpiry(b *testing.B) {
+	for _, live := range []int{256, 16384} {
+		b.Run(strconv.Itoa(live), func(b *testing.B) {
+			s, err := NewStack(StackConfig{SegmentationReferenceFreeze: time.Duration(live) * time.Microsecond})
+			if err != nil {
+				b.Fatal(err)
+			}
+			now := time.Unix(0, 0)
+			allocate := func() {
+				if _, err := s.allocateSegmentationReference(now); err != nil {
+					b.Fatal(err)
+				}
+				now = now.Add(time.Microsecond)
+			}
+			for range live {
+				allocate()
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				allocate()
+			}
+			if got := len(s.frozenSegmentation); got != live {
+				b.Fatalf("got %d frozen references, want %d", got, live)
+			}
+		})
+	}
+}
+
 // TestSegmentationReferenceFreeze checks that a reference is not reused while
 // frozen, across the 24-bit wrap, and is reused once the freeze ends.
 func TestSegmentationReferenceFreeze(t *testing.T) {
@@ -98,15 +128,70 @@ func TestSegmentationReferenceFreeze(t *testing.T) {
 	if ref, _ := s.allocateSegmentationReference(now.Add(DefaultSegmentationReferenceFreeze)); ref != 0xfffffe {
 		t.Fatalf("allocated %#x after the freeze ended, want 0xfffffe", ref)
 	}
-	if len(s.frozenSegmentationOrder) != len(s.frozenSegmentation) {
-		t.Fatalf("freeze bookkeeping: %d ordered, %d mapped", len(s.frozenSegmentationOrder), len(s.frozenSegmentation))
+	if n := len(s.frozenSegmentationOrder) - s.frozenSegmentationHead; n != len(s.frozenSegmentation) {
+		t.Fatalf("freeze bookkeeping: %d ordered, %d mapped", n, len(s.frozenSegmentation))
 	}
 }
 
-// TestBinarySearchesMatchLinearScan checks the two searches for the most user
-// data that fits — segmentCapacity and fitReturn — against a linear scan, over
-// many address lengths and maximum message sizes.
-func TestBinarySearchesMatchLinearScan(t *testing.T) {
+func TestStaggeredReferenceExpiry(t *testing.T) {
+	const live = 7
+	s, err := NewStack(StackConfig{SegmentationReferenceFreeze: live * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.nextSegmentationReference = 0
+	for i := range uint32(100) {
+		now := time.Unix(int64(i), 0)
+		if ref, err := s.allocateSegmentationReference(now); err != nil || ref != i {
+			t.Fatalf("step %d: reference %d, %v", i, ref, err)
+		}
+		for j, f := range s.frozenSegmentationOrder[:s.frozenSegmentationHead] {
+			if f != (frozenReference{}) {
+				t.Fatalf("step %d: expired slot %d still holds %+v", i, j, f)
+			}
+		}
+		active := s.frozenSegmentationOrder[s.frozenSegmentationHead:]
+		if len(active) != min(int(i)+1, live) || len(active) != len(s.frozenSegmentation) || len(s.frozenSegmentationOrder) > 2*live {
+			t.Fatalf("step %d: %d active, %d frozen, queue length %d", i, len(active), len(s.frozenSegmentation), len(s.frozenSegmentationOrder))
+		}
+		for j, f := range active {
+			if f.ref != i-uint32(len(active)-1-j) || !s.frozenSegmentation[f.ref].After(now) {
+				t.Fatalf("step %d: unexpected frozen reference %+v at %d", i, f, j)
+			}
+		}
+	}
+}
+
+func TestFrozenReferenceQueueDrains(t *testing.T) {
+	now := time.Unix(0, 0)
+	for _, peak := range []int{256, 257, 16384} {
+		s, err := NewStack(StackConfig{SegmentationReferenceFreeze: time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.frozenSegmentationOrder = make([]frozenReference, 0, peak)
+		for range peak {
+			if _, err := s.allocateSegmentationReference(now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ref, err := s.allocateSegmentationReference(now.Add(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		queue := s.frozenSegmentationOrder
+		if cap(queue) > 256 || (peak == 256 && cap(queue) != peak) {
+			t.Errorf("peak %d: capacity after drain = %d", peak, cap(queue))
+		}
+		if s.frozenSegmentationHead != 0 || len(queue) != 1 || queue[0].ref != ref || len(s.frozenSegmentation) != 1 {
+			t.Fatalf("peak %d: head %d, queued %d, frozen %d", peak, s.frozenSegmentationHead, len(queue), len(s.frozenSegmentation))
+		}
+	}
+}
+
+// Compare segmentCapacity and fitReturn with a linear scan over many
+// address lengths and maximum message sizes.
+func TestCapacityAndReturnMatchLinearScan(t *testing.T) {
 	r := rand.New(rand.NewSource(3))
 	address := func(n int) params.PartyAddress {
 		if n == 0 {
@@ -114,20 +199,25 @@ func TestBinarySearchesMatchLinearScan(t *testing.T) {
 		}
 		return params.NewGlobalTitleAddress(&params.GlobalTitle{Indicator: params.GTITTNPESNAI, AddressInformation: make([]byte, n)}, 8)
 	}
-	for range 300 {
+	for i := range 400 {
 		limit := 20 + r.Intn(400)
 		s, err := NewStack(StackConfig{MaxMessageSize: limit})
 		if err != nil {
 			t.Fatal(err)
 		}
 		called, calling := address(r.Intn(60)), address(r.Intn(60))
+		if i >= 300 {
+			// Include addresses near and beyond the optional pointer's reach.
+			called = address(180 + r.Intn(80))
+		}
 		req := UnitdataRequest{CalledPartyAddress: called, CallingPartyAddress: calling, ReturnOnError: r.Intn(2) == 0}
 		if r.Intn(3) == 0 {
 			imp := params.Importance(1)
 			req.Importance = &imp
 		}
 
-		got := s.segmentCapacity(req, limit)
+		calledLen, callingLen := len(must(called.MarshalBinary())), len(must(calling.MarshalBinary()))
+		got := segmentCapacity(calledLen+callingLen, req.Importance != nil, limit)
 		want := 0
 		for n := 1; n <= maxData; n++ {
 			probe := &XUDT{ProtocolClass: params.ProtocolClass{Class: 1, ReturnOnError: req.ReturnOnError}, HopCounter: s.cfg.HopCounter,
@@ -138,7 +228,7 @@ func TestBinarySearchesMatchLinearScan(t *testing.T) {
 			}
 		}
 		if got != want {
-			t.Fatalf("segmentCapacity(max %d, addresses %d/%d) = %d, linear scan %d", limit, len(must(called.MarshalBinary())), len(must(calling.MarshalBinary())), got, want)
+			t.Fatalf("segmentCapacity(max %d, addresses %d/%d) = %d, linear scan %d", limit, calledLen, callingLen, got, want)
 		}
 
 		data := make([]byte, 1+r.Intn(600))
@@ -201,7 +291,9 @@ func TestReassemblyMemory(t *testing.T) {
 	s.RegisterSubsystem(8)
 	held := func() (n int) {
 		for _, p := range s.reassemblies {
-			n += cap(p.data)
+			for _, part := range p.parts {
+				n += cap(part)
+			}
 		}
 		return n
 	}
