@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"github.com/gomaja/go-pointcode"
 	"github.com/gomaja/go-sccp"
 	"github.com/gomaja/go-sccp/params"
 )
@@ -494,14 +495,18 @@ func TestSegmentationThreshold(t *testing.T) {
 	if n := len(mustUnitdata(t, s, request(payload(159)))); n != 1 {
 		t.Fatalf("159 octets below Z: %d messages", n)
 	}
-	// At Z the data is segmented into segments of at most Z octets; one
-	// segment is sent as an ordinary message of the requested class, without
-	// the segmentation parameter (Q.713 Table 19 Note 2).
+	// At Z a UDT fits exactly, even though a segmented XUDT would carry
+	// only 151 octets (Q.713 Tables 11 and 19).
 	req := request(payload(160))
 	req.ProtocolClass = 0
+	req.MaxMessageSize = 172
 	tr := mustUnitdata(t, s, req)
-	if u, ok := tr[0].Message.(*sccp.UDT); len(tr) != 1 || !ok || u.ProtocolClass.Class != 0 {
+	if u, ok := tr[0].Message.(*sccp.UDT); len(tr) != 1 || !ok || len(tr[0].Data) != 172 || u.ProtocolClass.Class != 0 {
 		t.Fatalf("160 octets at Z: %d messages, first %v", len(tr), tr[0].Message)
+	}
+	req.MaxMessageSize--
+	if n := len(segmentsOf(t, mustUnitdata(t, s, req))); n != 2 {
+		t.Fatalf("160 octets at Z with a 171-octet limit: %d segments", n)
 	}
 	if segs := segmentsOf(t, mustUnitdata(t, s, request(payload(161)))); len(segs) != 2 || len(segs[0].Data) != 81 {
 		t.Fatalf("161 octets at Z: %d segments", len(segs))
@@ -1295,7 +1300,106 @@ func TestRequestsRefuseUnroutableCalledAddress(t *testing.T) {
 		}
 	}
 	req.CallingPartyAddress = params.PartyAddress{}
-	mustUnitdata(t, a, req)
+	req.ReturnOnError = false
+	if _, err := a.Unitdata(req); !errors.Is(err, sccp.ErrInvalidRequest) {
+		t.Errorf("international calling address without SSN: %v", err)
+	}
+}
+
+// ITU-T Q.714 (05/01) §§2.7.1, 4.2. A service message routes on the
+// original calling address. A relay may also segment a single LUDT.
+func TestUnitdataRequiresCallingAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  sccp.StackConfig
+		size int
+		roe  bool
+	}{
+		{"UDTS", sccp.StackConfig{}, 1, true},
+		{"XUDTS", sccp.StackConfig{UseXUDT: true}, 1, true},
+		{"LUDTS", sccp.StackConfig{UseLUDT: true, MaxMessageSize: 600}, 300, true},
+		{"segments", sccp.StackConfig{}, 300, false},
+		{"threshold", sccp.StackConfig{SegmentationThreshold: 160}, 161, false},
+		{"relay", sccp.StackConfig{UseLUDT: true, MaxMessageSize: 600}, 300, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newStack(t, newClock(), pcA, tc.cfg)
+			req := request(payload(tc.size))
+			req.ReturnOnError = tc.roe
+			for _, calling := range []params.PartyAddress{
+				{}, {HasPointCode: true, PointCode: pcA}, {HasSSN: true, SSN: 7},
+				{RouteOnSSN: true, HasPointCode: true, PointCode: pcA}, params.NewSSNAddress(0),
+			} {
+				req.CallingPartyAddress = calling
+				if res, err := a.Unitdata(req); !errors.Is(err, sccp.ErrInvalidRequest) || len(res.Transfers) != 0 {
+					t.Errorf("calling address %+v: %d transfers, %v", calling, len(res.Transfers), err)
+				}
+			}
+		})
+	}
+}
+
+// Q.714 (05/01) §4.2 swaps the addresses. A local GT match alone
+// cannot identify the subsystem that should receive the notice.
+func TestUnitdataGlobalTitleReturn(t *testing.T) {
+	gt, err := params.NewGlobalTitle4(0, params.NPISDNTelephony, params.NAIInternationalNumber, "1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		want sccp.MsgType
+		cfg  sccp.StackConfig
+		size int
+	}{
+		{sccp.MsgTypeUDTS, sccp.StackConfig{NetworkIndicator: pointcode.NINational}, 1},
+		{sccp.MsgTypeXUDTS, sccp.StackConfig{UseXUDT: true}, 1},
+		{sccp.MsgTypeLUDTS, sccp.StackConfig{UseLUDT: true, MaxMessageSize: 600}, 300},
+	} {
+		t.Run(tc.want.String(), func(t *testing.T) {
+			a := newStack(t, newClock(), pcA, tc.cfg, 7)
+			b := newStack(t, newClock(), pcB, tc.cfg)
+			req := request(payload(tc.size))
+			for _, calling := range []params.PartyAddress{{GlobalTitle: gt}, params.NewGlobalTitleAddress(gt, 0)} {
+				req.CallingPartyAddress = calling
+				if res, err := a.Unitdata(req); !errors.Is(err, sccp.ErrInvalidRequest) || len(res.Transfers) != 0 {
+					t.Errorf("return to %+v: %d transfers, %v", calling, len(res.Transfers), err)
+				}
+			}
+			req.CallingPartyAddress = params.NewGlobalTitleAddress(gt, 7)
+			ret := onlyReturn(t, deliver(b, mustUnitdata(t, a, req)...))
+			res := deliver(a, ret)
+			if len(res.Indications) != 1 || len(res.Discards) != 0 {
+				t.Fatalf("notice delivery: %+v", res)
+			}
+			n, ok := res.Indications[0].(*sccp.NoticeIndication)
+			if !ok || n.MessageType != tc.want || n.CalledPartyAddress.SSN != 7 || !bytes.Equal(n.Data, req.Data) {
+				t.Fatalf("unexpected notice: %+v", res.Indications[0])
+			}
+		})
+	}
+}
+
+// ITU-T Q.713 (03/01) §3.5 retains indicator-only addresses on receipt.
+func TestLegacyCallingAddress(t *testing.T) {
+	for _, extended := range []bool{false, true} {
+		a := newStack(t, newClock(), pcA, sccp.StackConfig{UseXUDT: extended, NetworkIndicator: pointcode.NINational})
+		b := newStack(t, newClock(), pcB, sccp.StackConfig{}, 8)
+		req := request(payload(10))
+		req.CallingPartyAddress = params.PartyAddress{}
+		req.ReturnOnError = false
+		tr := mustUnitdata(t, a, req)
+		// A legacy sender can still set the return option (Q.713 §3.6).
+		tr[0].NI = pointcode.NIInternational
+		tr[0].Data[1] |= 0x80
+		res := deliver(b, tr...)
+		if len(res.Indications) != 1 || len(res.Discards) != 0 {
+			t.Fatalf("extended %t: %+v", extended, res)
+		}
+		u := res.Indications[0].(*sccp.UnitdataIndication)
+		if !u.CallingPartyAddress.IndicatorOnly() || !u.ReturnOnError || !bytes.Equal(u.Data, req.Data) {
+			t.Fatalf("legacy indication: %+v", u)
+		}
+	}
 }
 
 // TestUnitdataImportance checks ITU-T Q.714 (05/01) §2.6.2: the importance

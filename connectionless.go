@@ -14,6 +14,9 @@ const (
 	// maxData is the largest data parameter: ITU-T Q.713 (03/01) §3.16.
 	maxData = 255
 
+	// ITU-T Q.713 (03/01) Table 19 Note 1 limits Y even on broadband links.
+	maxXUDTData = 254
+
 	// MaxLongData is the largest long data parameter, and the largest user
 	// data the connectionless service carries: ITU-T Q.713 (03/01) §3.20 and
 	// Q.714 (05/01) §4.1.1.1.1.
@@ -151,8 +154,8 @@ type XUDT struct {
 	HopCounter          params.HopCounter
 	CalledPartyAddress  params.PartyAddress
 	CallingPartyAddress params.PartyAddress
-	// Data is the SCCP-user data, 1 to 255 octets (§3.16). How much fits
-	// depends on the addresses and the optional parameters: Table 19 Note 1.
+	// Data is the SCCP-user data. The length indicator carries 1 to 255
+	// octets (§3.16). Unitdata originates at most 254 (Table 19 Note 1).
 	Data []byte
 
 	// Segmentation is present in the segments of a segmented message only

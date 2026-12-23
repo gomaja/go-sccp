@@ -348,8 +348,7 @@ func (s *Stack) requestConnection(ref params.LocalReference, states ...Connectio
 // The error is ErrInvalidRequest, wrapping ErrLocalReferenceExhausted when no
 // local reference is free; no connection section is then allocated.
 func (s *Stack) Connect(req ConnectRequest) (params.LocalReference, Result, error) {
-	now := s.cfg.Now()
-	s.mu.Lock()
+	now := s.lockEvent()
 	defer s.mu.Unlock()
 	var res Result
 	s.expire(now, &res)
@@ -364,7 +363,10 @@ func (s *Stack) Connect(req ConnectRequest) (params.LocalReference, Result, erro
 	if dpc > params.MaxPointCode {
 		return 0, res, fmt.Errorf("%w: destination point code %d exceeds %d", ErrInvalidRequest, dpc, params.MaxPointCode)
 	}
-	if err := checkCalledAddress(req.CalledPartyAddress); err != nil {
+	if err := checkCalledAddress(s.cfg.NetworkIndicator, req.CalledPartyAddress); err != nil {
+		return 0, res, err
+	}
+	if err := checkNetworkAddress(s.cfg.NetworkIndicator, req.CallingPartyAddress, "calling"); err != nil {
 		return 0, res, err
 	}
 	if err := checkImportance(req.Importance); err != nil {
@@ -410,8 +412,7 @@ func (s *Stack) Connect(req ConnectRequest) (params.LocalReference, Result, erro
 // cannot be sent. The request then stays pending, and the Result holds only
 // what the timers that were due produced.
 func (s *Stack) Accept(ref params.LocalReference, resp ConnectResponse) (Result, error) {
-	now := s.cfg.Now()
-	s.mu.Lock()
+	now := s.lockEvent()
 	defer s.mu.Unlock()
 	var res Result
 	s.expire(now, &res)
@@ -420,6 +421,9 @@ func (s *Stack) Accept(ref params.LocalReference, resp ConnectResponse) (Result,
 		return res, err
 	}
 	if err := checkImportance(resp.Importance); err != nil {
+		return res, err
+	}
+	if err := checkNetworkAddress(c.Remote.NI, resp.RespondingAddress, "responding"); err != nil {
 		return res, err
 	}
 	m := &CC{DestinationLocalReference: c.RemoteReference, SourceLocalReference: ref, ProtocolClass: params.ProtocolClass{Class: 2}, CalledPartyAddress: copyConnectionAddress(resp.RespondingAddress), Data: clone(resp.Data), Importance: limitImportance(MsgTypeCC, resp.Importance)}
@@ -439,8 +443,7 @@ func (s *Stack) Accept(ref params.LocalReference, resp ConnectResponse) (Result,
 // MaxDataLength or cannot be sent. No DT1 is then sent: the Result holds only
 // what the timers that were due produced.
 func (s *Stack) SendData(ref params.LocalReference, data []byte) (Result, error) {
-	now := s.cfg.Now()
-	s.mu.Lock()
+	now := s.lockEvent()
 	defer s.mu.Unlock()
 	var res Result
 	s.expire(now, &res)
@@ -479,8 +482,7 @@ func (s *Stack) SendData(ref params.LocalReference, data []byte) (Result, error)
 // sent. The section is then unchanged, and the Result holds only what the
 // timers that were due produced.
 func (s *Stack) Disconnect(ref params.LocalReference, req DisconnectRequest) (Result, error) {
-	now := s.cfg.Now()
-	s.mu.Lock()
+	now := s.lockEvent()
 	defer s.mu.Unlock()
 	var res Result
 	s.expire(now, &res)

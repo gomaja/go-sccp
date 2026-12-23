@@ -22,7 +22,9 @@ const MaxSegments = params.MaxRemainingSegments + 1
 
 // UnitdataRequest is an N-UNITDATA request, ITU-T Q.711 (03/01) Table 12.
 type UnitdataRequest struct {
-	CalledPartyAddress  params.PartyAddress
+	CalledPartyAddress params.PartyAddress
+	// CallingPartyAddress must be routable with a nonzero SSN for ReturnOnError
+	// and identify the sender for segmentation, including a relay's LUDT.
 	CallingPartyAddress params.PartyAddress
 
 	// ProtocolClass is 0, or 1 to have the messages with the same
@@ -79,8 +81,7 @@ type UnitdataRequest struct {
 // The error is ErrInvalidRequest or ErrSegmentation; the Result then holds
 // only what the timers that were due produced.
 func (s *Stack) Unitdata(req UnitdataRequest) (Result, error) {
-	now := s.cfg.Now()
-	s.mu.Lock()
+	now := s.lockEvent()
 	defer s.mu.Unlock()
 	var res Result
 	s.expire(now, &res)
@@ -110,16 +111,31 @@ func (s *Stack) unitdata(now time.Time, req UnitdataRequest) ([]TransferRequest,
 	if messageSize < minMessageSize || messageSize > MaxBroadbandMessageSize {
 		return nil, fmt.Errorf("%w: maximum message size %d, want %d to %d", ErrInvalidRequest, messageSize, minMessageSize, MaxBroadbandMessageSize)
 	}
-	if err := checkCalledAddress(req.CalledPartyAddress); err != nil {
+	if err := checkCalledAddress(s.cfg.NetworkIndicator, req.CalledPartyAddress); err != nil {
 		return nil, err
 	}
-	if _, err := req.CallingPartyAddress.MarshalBinary(); err != nil {
-		return nil, fmt.Errorf("%w: calling party address: %w", ErrInvalidRequest, err)
+	if err := checkNetworkAddress(s.cfg.NetworkIndicator, &req.CallingPartyAddress, "calling"); err != nil {
+		return nil, err
+	}
+	// Q.713 (03/01) §3.5 and Q.714 (05/01) §4.2 swap the addresses on
+	// return. LocalGlobalTitle can recognize a GT but cannot supply an SSN.
+	if req.ReturnOnError && (!req.CallingPartyAddress.HasSSN || req.CallingPartyAddress.SSN == 0) {
+		return nil, fmt.Errorf("%w: return on error requires a nonzero calling party SSN", ErrInvalidRequest)
 	}
 	if !hasAddressElement(req.CallingPartyAddress) && !req.CallingPartyAddress.IndicatorOnly() {
-		// ITU-T Q.713 (03/01) Tables 11 and 19, Note 2: an address carries an
+		// Q.713 (03/01) Table 11 Note 2 and Table 19 Note 3: an address carries an
 		// element, or is the address indicator alone with bits 1-7 zero.
 		return nil, fmt.Errorf("%w: calling party address without an address element", ErrInvalidRequest)
+	}
+	// Validate the address encodings once and save their lengths for sizing.
+	var buf [params.MaxVariableLength]byte
+	called, err := req.CalledPartyAddress.AppendBinary(buf[:0])
+	if err != nil {
+		return nil, fmt.Errorf("%w: called party address: %w", ErrInvalidRequest, err)
+	}
+	calling, err := req.CallingPartyAddress.AppendBinary(buf[:0])
+	if err != nil {
+		return nil, fmt.Errorf("%w: calling party address: %w", ErrInvalidRequest, err)
 	}
 	if err := checkImportance(req.Importance); err != nil {
 		return nil, err
@@ -135,25 +151,24 @@ func (s *Stack) unitdata(now time.Time, req UnitdataRequest) ([]TransferRequest,
 	if dpc > params.MaxPointCode {
 		return nil, fmt.Errorf("%w: destination point code %d exceeds %d", ErrInvalidRequest, dpc, params.MaxPointCode)
 	}
-	label := RoutingLabel{OPC: s.cfg.PointCode, DPC: dpc, SLS: s.sls(req.ProtocolClass, req.SequenceControl), NI: s.cfg.NetworkIndicator}
 	limits := MarshalOptions{MaxMessageSize: messageSize}
-
-	single := func() ([]TransferRequest, error) {
-		m := s.singleMessage(req)
-		b, err := limits.Marshal(m)
-		if err != nil {
+	single, wire := s.singleMessage(req, limits)
+	// Q.714 (05/01) §4.1.1.1.1 leaves segmentation at Z to local policy.
+	z := s.cfg.SegmentationThreshold
+	unsegmented := single != nil && (z == 0 || len(req.Data) <= z)
+	// Q.713 (03/01) §3.5, Q.714 (05/01) §§2.7.1, 4.2. A return swaps
+	// the addresses. Every segment needs an unambiguous caller, including
+	// segments that a relay may make from an LUDT (§4.1.1.1.2).
+	if req.ReturnOnError || !unsegmented {
+		if err := checkAddressRoute(req.CallingPartyAddress, "calling"); err != nil {
 			return nil, err
 		}
-		return []TransferRequest{{RoutingLabel: label, Message: m, Data: b}}, nil
 	}
-
-	// §4.1.1.1.1: below Z the SCCP shall avoid segmentation.
-	z := s.cfg.SegmentationThreshold
-	transfers, singleErr := single()
-	if singleErr == nil && (z == 0 || len(req.Data) < z) {
-		return transfers, nil
+	label := RoutingLabel{OPC: s.cfg.PointCode, DPC: dpc, SLS: s.sls(req.ProtocolClass, req.SequenceControl), NI: s.cfg.NetworkIndicator}
+	if unsegmented {
+		return []TransferRequest{{RoutingLabel: label, Message: single, Data: wire}}, nil
 	}
-	if s.cfg.UseLUDT && singleErr != nil {
+	if s.cfg.UseLUDT && single == nil {
 		l := &LUDT{
 			ProtocolClass:       params.ProtocolClass{Class: req.ProtocolClass, ReturnOnError: req.ReturnOnError},
 			HopCounter:          s.cfg.HopCounter,
@@ -182,7 +197,7 @@ func (s *Stack) unitdata(now time.Time, req UnitdataRequest) ([]TransferRequest,
 		}
 	}
 
-	capacity := s.segmentCapacity(req, messageSize)
+	capacity := segmentCapacity(len(called)+len(calling), req.Importance != nil, messageSize)
 	if z != 0 {
 		capacity = min(capacity, z)
 	}
@@ -193,19 +208,12 @@ func (s *Stack) unitdata(now time.Time, req UnitdataRequest) ([]TransferRequest,
 	if n > MaxSegments {
 		return nil, fmt.Errorf("%w: %d octets need %d segments of at most %d octets, more than %d", ErrSegmentation, len(req.Data), n, capacity, MaxSegments)
 	}
-	if n == 1 {
-		// Z asked for segmentation but one segment holds the user data: it
-		// goes as one ordinary message of the requested class, since the
-		// segmentation parameter "Should not be present in case of a single
-		// XUDT message" (ITU-T Q.713 (03/01) Table 19 Note 2).
-		return single()
-	}
 	ref, err := s.allocateSegmentationReference(now)
 	if err != nil {
 		return nil, err
 	}
 
-	transfers = make([]TransferRequest, 0, n)
+	transfers := make([]TransferRequest, 0, n)
 	for i, chunk := range splitSegments(req.Data, n) {
 		x := &XUDT{
 			ProtocolClass:       params.ProtocolClass{Class: 1, ReturnOnError: req.ReturnOnError && i == 0},
@@ -223,7 +231,6 @@ func (s *Stack) unitdata(now time.Time, req UnitdataRequest) ([]TransferRequest,
 		}
 		b, err := limits.Marshal(x)
 		if err != nil {
-			// segmentCapacity encoded a segment of this size successfully.
 			return nil, fmt.Errorf("%w: segment %d: %w", ErrSegmentation, i, err)
 		}
 		transfers = append(transfers, TransferRequest{RoutingLabel: label, Message: x, Data: b})
@@ -231,16 +238,29 @@ func (s *Stack) unitdata(now time.Time, req UnitdataRequest) ([]TransferRequest,
 	return transfers, nil
 }
 
-// singleMessage returns the unsegmented message for a request. It shares no
-// memory with the request.
-func (s *Stack) singleMessage(req UnitdataRequest) Message {
+// singleMessage returns the unsegmented UDT or XUDT and its encoding,
+// or nil for both if the data does not fit.
+func (s *Stack) singleMessage(req UnitdataRequest, limits MarshalOptions) (Message, []byte) {
+	extended := s.cfg.UseXUDT || req.Importance != nil
+	// Q.713 (03/01) Table 19 Note 1 caps XUDT at 254 even when the
+	// one-octet length indicator and the MTP-SAP could carry 255.
+	if len(req.Data) > maxData || (extended && len(req.Data) > maxXUDTData) {
+		return nil, nil
+	}
 	class := params.ProtocolClass{Class: req.ProtocolClass, ReturnOnError: req.ReturnOnError}
 	data := clone(req.Data)
-	if !s.cfg.UseXUDT && req.Importance == nil {
-		return &UDT{ProtocolClass: class, CalledPartyAddress: req.CalledPartyAddress.Clone(), CallingPartyAddress: req.CallingPartyAddress.Clone(), Data: data}
+	var m Message
+	if extended {
+		m = &XUDT{ProtocolClass: class, HopCounter: s.cfg.HopCounter, CalledPartyAddress: req.CalledPartyAddress.Clone(),
+			CallingPartyAddress: req.CallingPartyAddress.Clone(), Data: data, Importance: limitImportance(MsgTypeXUDT, req.Importance)}
+	} else {
+		m = &UDT{ProtocolClass: class, CalledPartyAddress: req.CalledPartyAddress.Clone(), CallingPartyAddress: req.CallingPartyAddress.Clone(), Data: data}
 	}
-	return &XUDT{ProtocolClass: class, HopCounter: s.cfg.HopCounter, CalledPartyAddress: req.CalledPartyAddress.Clone(),
-		CallingPartyAddress: req.CallingPartyAddress.Clone(), Data: data, Importance: limitImportance(MsgTypeXUDT, req.Importance)}
+	wire, err := limits.Marshal(m)
+	if err != nil {
+		return nil, nil
+	}
+	return m, wire
 }
 
 // segmentCapacity returns the most user data one segment of the request can
@@ -248,32 +268,19 @@ func (s *Stack) singleMessage(req UnitdataRequest) Message {
 // 247 octets with three-octet addresses and the segmentation parameter. It is
 // bounded by the data length indicator, the maximum message size and the
 // one-octet pointer to the optional part.
-func (s *Stack) segmentCapacity(req UnitdataRequest, messageSize int) int {
-	limits := MarshalOptions{MaxMessageSize: messageSize}
-	probe := &XUDT{
-		ProtocolClass:       params.ProtocolClass{Class: 1, ReturnOnError: req.ReturnOnError},
-		HopCounter:          s.cfg.HopCounter,
-		CalledPartyAddress:  req.CalledPartyAddress,
-		CallingPartyAddress: req.CallingPartyAddress,
-		Segmentation:        &params.Segmentation{FirstSegment: true, RemainingSegments: params.MaxRemainingSegments},
-		Importance:          req.Importance,
+func segmentCapacity(addressOctets int, importance bool, messageSize int) int {
+	// Q.713 (03/01) §4.18, Table 19. Three fixed octets, four pointers,
+	// three length indicators, the addresses and the optional part.
+	const fixed = 3 + 4
+	variable := 3 + addressOctets
+	optional := 6 + 1 // segmentation and end of optional parameters
+	if importance {
+		optional += 3
 	}
-	fits := func(n int) bool {
-		probe.Data = make([]byte, n)
-		_, err := limits.Marshal(probe)
-		return err == nil
-	}
-	// Fitting is monotonic in the data length: find the largest n that fits.
-	lo, hi := 0, maxData
-	for lo < hi {
-		mid := (lo + hi + 1) / 2
-		if fits(mid) {
-			lo = mid
-		} else {
-			hi = mid - 1
-		}
-	}
-	return lo
+	// §2.3. The final pointer starts at its own octet and spans all
+	// mandatory variable parameters. If it fits, so do the other pointers.
+	const maxPointer = 1<<8 - 1
+	return max(0, min(maxXUDTData, maxPointer-1-variable, messageSize-fixed-variable-optional))
 }
 
 // splitSegments splits data into n segments as equal as possible, the longer
@@ -300,21 +307,50 @@ func cloneImportance(i *params.Importance) *params.Importance {
 	return new(*i)
 }
 
-// checkCalledAddress refuses a called party address the originating node must
+// Q.704 (07/96) §14.2.2 reserves NI 01 for international use.
+func international(ni pointcode.NetworkIndicator) bool {
+	return ni == pointcode.NIInternational || ni == pointcode.NIInternationalSpare
+}
+
+func checkCalledAddress(ni pointcode.NetworkIndicator, a params.PartyAddress) error {
+	if err := checkNetworkAddress(ni, &a, "called"); err != nil {
+		return err
+	}
+	return checkAddressRoute(a, "called")
+}
+
+// Q.713 (03/01) §§3.4.1, 3.4.2.3.4, Annex B.2 items 1-2 and Q.714
+// (05/01) §2.7.2. On the international network an unknown SSN is
+// encoded as zero. Any GT carried across the boundary uses GTI 4.
+func checkNetworkAddress(ni pointcode.NetworkIndicator, a *params.PartyAddress, role string) error {
+	if a == nil || !international(ni) {
+		return nil
+	}
+	switch {
+	case a.NationalUse:
+		return fmt.Errorf("%w: national-use bit in international %s party address", ErrInvalidRequest, role)
+	case !a.HasSSN:
+		return fmt.Errorf("%w: international %s party address without SSN", ErrInvalidRequest, role)
+	case !a.RouteOnSSN && a.GlobalTitle == nil:
+		return fmt.Errorf("%w: international %s party address routed on GT without GT", ErrInvalidRequest, role)
+	case a.GlobalTitle != nil && a.GlobalTitle.Indicator != params.GTITTNPESNAI:
+		return fmt.Errorf("%w: international %s party global title requires GTI 4", ErrInvalidRequest, role)
+	}
+	return nil
+}
+
+// checkAddressRoute refuses a called party address the originating node must
 // not send, ITU-T Q.714 (05/01) §2.2.2.1: routed on SSN, it carries a subsystem
 // number other than 0 (item 2; §3.8.3.3 b6); with SSN 0 or none it carries a
 // global title and is routed on GT (item 3: "the routing indicator shall be
 // set to "Route on GT""), SSN 0 without a global title being incomplete (item
 // 5); routed on GT, it carries a global title (§3.8.3.3 b7).
-func checkCalledAddress(a params.PartyAddress) error {
-	if _, err := a.MarshalBinary(); err != nil {
-		return fmt.Errorf("%w: called party address: %w", ErrInvalidRequest, err)
-	}
+func checkAddressRoute(a params.PartyAddress, role string) error {
 	switch {
 	case a.RouteOnSSN && (!a.HasSSN || a.SSN == 0):
-		return fmt.Errorf("%w: called party address routed on SSN without a subsystem number", ErrInvalidRequest)
+		return fmt.Errorf("%w: %s party address routed on SSN without a subsystem number", ErrInvalidRequest, role)
 	case !a.RouteOnSSN && a.GlobalTitle == nil:
-		return fmt.Errorf("%w: called party address routed on GT without GT", ErrInvalidRequest)
+		return fmt.Errorf("%w: %s party address routed on GT without GT", ErrInvalidRequest, role)
 	}
 	return nil
 }
@@ -357,15 +393,33 @@ type frozenReference struct {
 // that is not frozen, and freezes it (ITU-T Q.714 (05/01) §4.1.1.1.2; the
 // mechanism is implementation dependent, footnote 7).
 func (s *Stack) allocateSegmentationReference(now time.Time) (uint32, error) {
-	i := 0
-	for i < len(s.frozenSegmentationOrder) && !s.frozenSegmentationOrder[i].until.After(now) {
-		f := s.frozenSegmentationOrder[i]
+	queue := s.frozenSegmentationOrder
+	head := s.frozenSegmentationHead
+	for head < len(queue) && !queue[head].until.After(now) {
+		f := queue[head]
 		if until, ok := s.frozenSegmentation[f.ref]; ok && until.Equal(f.until) {
 			delete(s.frozenSegmentation, f.ref)
 		}
-		i++
+		queue[head] = frozenReference{}
+		head++
 	}
-	s.frozenSegmentationOrder = slices.Delete(s.frozenSegmentationOrder, 0, i)
+	// Reuse small queues between bursts, but release large backing arrays
+	// once drained. A frozenReference occupies 32 bytes on 64-bit systems.
+	const maxIdleReferences = 256
+	if head > 0 && head == len(queue) {
+		if cap(queue) > maxIdleReferences {
+			queue = nil
+		}
+		s.frozenSegmentationOrder = queue[:0]
+		head = 0
+	} else if head > 0 && head >= len(queue)-head {
+		// Each expiry pays for moving at most one live reference.
+		n := copy(queue, queue[head:])
+		clear(queue[n:])
+		s.frozenSegmentationOrder = queue[:n]
+		head = 0
+	}
+	s.frozenSegmentationHead = head
 
 	if len(s.frozenSegmentation) > params.MaxSegmentationLocalReference {
 		return 0, fmt.Errorf("%w: every segmentation local reference is frozen", ErrSegmentation)
@@ -688,14 +742,12 @@ type reassemblyKey struct {
 
 type reassembly struct {
 	key   reassemblyKey
-	first unitdata // the first segment, with its data at data[:firstLen]
+	first unitdata // first.data shares the first entry in parts
 	ssn   uint8
 
-	expected      uint8 // remaining segment count of the next segment
-	segments      int
-	bound         int // first segment length x number of segments
-	firstLen      int
-	data          []byte // the user data so far, the only copy kept
+	segments      int // number announced by the first segment
+	parts         [][]byte
+	octets        int // sum of the lengths of parts
 	returnOnError bool
 	timer         *timer
 
@@ -719,14 +771,6 @@ func (s *Stack) segmentHash(u *unitdata) uint64 {
 	_, _ = h.Write(u.data)
 	_ = h.WriteByte(u.segmentation.RemainingSegments)
 	return h.Sum64()
-}
-
-// firstSegment returns the first segment as received, for the message return
-// procedure.
-func (p *reassembly) firstSegment() *unitdata {
-	u := p.first
-	u.data = p.data[:p.firstLen]
-	return &u
 }
 
 // reassemble runs ITU-T Q.714 (05/01) §4.1.1.2 for a segment. The subsystem
@@ -789,22 +833,18 @@ func (s *Stack) reassemble(now time.Time, u *unitdata, ssn uint8, res *Result) {
 			return
 		}
 		segments := int(seg.RemainingSegments) + 1
-		// Buffers hold exactly the octets received, so that the accounting
-		// is of the memory held.
-		buffer := make([]byte, len(u.data))
-		copy(buffer, u.data)
+		// The decoder owns an exact-length copy of each payload. Reserve
+		// only slice headers for the segments still to come.
 		p = &reassembly{
 			key:           key,
 			first:         *u,
 			ssn:           ssn,
-			expected:      seg.RemainingSegments - 1,
 			segments:      segments,
-			bound:         len(u.data) * segments, // §4.1.1.2.1
-			firstLen:      len(u.data),
-			data:          buffer,
+			parts:         make([][]byte, 1, segments),
+			octets:        len(u.data),
 			returnOnError: u.class.ReturnOnError,
 		}
-		p.first.data = nil
+		p.parts[0] = u.data
 		s.reassemblies[key] = p
 		s.reassemblySlots++
 		s.hold(key.label.peer(), len(u.data))
@@ -812,7 +852,7 @@ func (s *Stack) reassemble(now time.Time, u *unitdata, ssn uint8, res *Result) {
 			// §4.1.1.2.1 and §4.1.1.2.3.2: T(reassembly) expiry discards the
 			// message and is an error in message transport.
 			s.failReassembly(now, p, params.ReturnCauseErrorInMessageTransport,
-				fmt.Errorf("%w: T(reassembly) expired for reference %#06x with %d of %d segments", ErrReassembly, key.reference, p.segments-int(p.expected)-1, p.segments), res)
+				fmt.Errorf("%w: T(reassembly) expired for reference %#06x with %d of %d segments", ErrReassembly, key.reference, len(p.parts), p.segments), res)
 		})
 		return
 	}
@@ -826,19 +866,20 @@ func (s *Stack) reassemble(now time.Time, u *unitdata, ssn uint8, res *Result) {
 		return
 	}
 	p.returnOnError = p.returnOnError || u.class.ReturnOnError
-	total := len(p.data) + len(u.data)
+	total := p.octets + len(u.data)
+	expected := p.segments - len(p.parts) - 1
 	switch {
-	case seg.RemainingSegments != p.expected:
+	case int(seg.RemainingSegments) != expected:
 		// §4.1.1.2.2: out of sequence or duplicate: return, discard.
 		s.failReassembly(now, p, params.ReturnCauseErrorInMessageTransport,
-			fmt.Errorf("%w: reference %#06x, segment with %d remaining, want %d", ErrReassembly, key.reference, seg.RemainingSegments, p.expected), res)
+			fmt.Errorf("%w: reference %#06x, segment with %d remaining, want %d", ErrReassembly, key.reference, seg.RemainingSegments, expected), res)
 		res.discardUnitdata(u, fmt.Errorf("%w: out of sequence for reference %#06x", ErrReassembly, key.reference))
 		return
-	case total > p.bound:
+	case total > p.segments*len(p.first.data):
 		// §4.1.1.2.3.2: "the message length received exceeds the number of
 		// segments times the length of the first segment".
 		s.failReassembly(now, p, params.ReturnCauseErrorInMessageTransport,
-			fmt.Errorf("%w: reference %#06x, %d octets exceed %d segments of %d octets", ErrReassembly, key.reference, total, p.segments, p.firstLen), res)
+			fmt.Errorf("%w: reference %#06x, %d octets exceed %d segments of %d octets", ErrReassembly, key.reference, total, p.segments, len(p.first.data)), res)
 		res.discardUnitdata(u, fmt.Errorf("%w: segment too long for reference %#06x", ErrReassembly, key.reference))
 		return
 	case total > MaxLongData:
@@ -855,14 +896,10 @@ func (s *Stack) reassemble(now time.Time, u *unitdata, ssn uint8, res *Result) {
 		res.discardUnitdata(u, fmt.Errorf("%w: no buffer space for reference %#06x", ErrReassembly, key.reference))
 		return
 	}
-	// The buffer grows to the exact length, so that MaxReassemblyOctets bounds
-	// the memory held and not only the octets received.
-	data := make([]byte, total)
-	copy(data[copy(data, p.data):], u.data)
-	p.data = data
+	p.parts = append(p.parts, u.data)
+	p.octets = total
 	s.hold(key.label.peer(), len(u.data))
 	if seg.RemainingSegments > 0 {
-		p.expected--
 		return
 	}
 
@@ -881,7 +918,7 @@ func (s *Stack) reassemble(now time.Time, u *unitdata, ssn uint8, res *Result) {
 		ProtocolClass:       class,
 		ReturnOnError:       p.returnOnError,
 		Importance:          p.first.importance,
-		Data:                p.data,
+		Data:                slices.Concat(p.parts...),
 		Segments:            p.segments,
 	})
 }
@@ -915,10 +952,9 @@ func (s *Stack) rejectSegment(now time.Time, key reassemblyKey, u *unitdata, cau
 // the process becomes the record of its message in its own slot, so that
 // every message admitted to reassembly is recorded.
 func (s *Stack) failReassembly(now time.Time, p *reassembly, cause params.ReturnCause, reason error, res *Result) {
-	first := p.firstSegment()
-	s.reject(first, p.returnOnError, cause, reason, res)
-	s.hold(p.key.label.peer(), -len(p.data))
-	*p = reassembly{key: p.key, failed: true, firstKnown: true, firstHash: s.segmentHash(first), timer: p.timer}
+	s.reject(&p.first, p.returnOnError, cause, reason, res)
+	s.hold(p.key.label.peer(), -p.octets)
+	*p = reassembly{key: p.key, failed: true, firstKnown: true, firstHash: s.segmentHash(&p.first), timer: p.timer}
 	s.stop(p.timer)
 	p.timer = s.schedule(now.Add(s.cfg.ReassemblyTimeout), func(time.Time, *Result) { s.endReassembly(p) })
 }
@@ -932,7 +968,7 @@ func (s *Stack) endReassembly(p *reassembly) {
 		s.orphanRecords--
 	} else {
 		s.reassemblySlots--
-		s.hold(p.key.label.peer(), -len(p.data))
+		s.hold(p.key.label.peer(), -p.octets)
 	}
 	s.stop(p.timer)
 }

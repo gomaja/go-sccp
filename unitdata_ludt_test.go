@@ -33,29 +33,37 @@ func encodedSize(t *testing.T, m sccp.Message) int {
 	return len(b)
 }
 
-// singleCapacity derives the boundary from the codec's lengths and pointers.
-func singleCapacity(t *testing.T, xudt bool, size int) int {
-	t.Helper()
-	req := request(nil)
-	for n := 1; n <= sccp.MaxLongData; n++ {
-		var m sccp.Message = &sccp.UDT{CalledPartyAddress: req.CalledPartyAddress, CallingPartyAddress: req.CallingPartyAddress, Data: payload(n)}
-		if xudt {
-			m = &sccp.XUDT{HopCounter: 15, CalledPartyAddress: req.CalledPartyAddress, CallingPartyAddress: req.CallingPartyAddress, Data: payload(n)}
+// Q.713 (03/01) Table 19 Note 1 caps Y even when the MTP-SAP
+// has room for a 14-octet header and 255 octets of user data.
+func TestUnitdataXUDTDataLimit(t *testing.T) {
+	s := newStack(t, newClock(), pcA, sccp.StackConfig{UseXUDT: true, MaxMessageSize: 269})
+	for _, tc := range []struct{ size, count int }{{254, 1}, {255, 2}} {
+		req := request(payload(tc.size))
+		tr := mustUnitdata(t, s, req)
+		if len(tr) != tc.count {
+			t.Fatalf("%d octets: got %d transfers, want %d", tc.size, len(tr), tc.count)
 		}
-		if _, err := (sccp.MarshalOptions{MaxMessageSize: size}).Marshal(m); err != nil {
-			return n - 1
+		for _, out := range tr {
+			m, err := sccp.ParseMessage(out.Data)
+			x, ok := m.(*sccp.XUDT)
+			if err != nil || !ok || (x.Segmentation != nil) != (tc.count > 1) || len(x.Data) > 254 {
+				t.Fatalf("%d octets: unexpected XUDT: %v, %v", tc.size, m, err)
+			}
+		}
+		far := newStack(t, newClock(), pcB, sccp.StackConfig{}, 8)
+		if got := onlyUnitdata(t, deliver(far, tr...)); !bytes.Equal(got.Data, req.Data) {
+			t.Fatalf("%d octets: data changed in transit", tc.size)
 		}
 	}
-	t.Fatal("ordinary message carried all long data")
-	return 0
 }
 
 func TestUnitdataLUDTSelection(t *testing.T) {
 	broad := sccp.MaxBroadbandMessageSize
 	narrow := sccp.DefaultMaxMessageSize
 	longSize := encodedSize(t, ludtFor(request(payload(600)), 15))
-	udtCapacity := singleCapacity(t, false, broad)
-	xudtCapacity := singleCapacity(t, true, broad)
+	// SSN-only addresses without optional parameters, Q.713 (03/01)
+	// Tables 11 and 19 Note 1. The broadband maximum leaves room for both.
+	const udtCapacity, xudtCapacity = 255, 254
 	for _, tc := range []struct {
 		name                            string
 		useLUDT, useXUDT                bool

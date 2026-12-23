@@ -23,7 +23,7 @@ import (
 // a stack with small reassembly bounds. After every step it checks the
 // reassembly bookkeeping (ITU-T Q.714 (05/01) §4.1.1.2) and that every message
 // the stack sends is a valid service message within its maximum message size.
-// Requests vary the data, per-request maximum and UseLUDT; their encoded
+// Requests vary the data, per-request maximum, UseXUDT and UseLUDT. Their encoded
 // transfers must fit that maximum and deliver the original data to a second
 // stack, with an LUDT carrying the whole request and relay segmentation data.
 //
@@ -51,7 +51,7 @@ func FuzzUnitdataTransfer(f *testing.F) {
 	}
 	seed := func(script []byte, size int) {
 		for _, useLUDT := range []bool{false, true} {
-			f.Add(script, size, useLUDT, bytes.Repeat([]byte{0xa5, 0x5a}, 300))
+			f.Add(script, size, useLUDT, false, bytes.Repeat([]byte{0xa5, 0x5a}, 300))
 		}
 	}
 	seed(script(step(0, segment(1, true, 2, 200, true)), step(0, segment(1, false, 1, 200, false)), step(0, segment(1, false, 0, 100, false))), 0)
@@ -68,13 +68,28 @@ func FuzzUnitdataTransfer(f *testing.F) {
 
 	for _, n := range []int{0, 1, 159, 160, 161, 255, 256, 1000, MaxLongData, MaxLongData + 1} {
 		for _, useLUDT := range []bool{false, true} {
-			f.Add([]byte{}, MaxBroadbandMessageSize, useLUDT, bytes.Repeat([]byte{0x37}, n))
+			f.Add([]byte{}, MaxBroadbandMessageSize, useLUDT, false, bytes.Repeat([]byte{0x37}, n))
+		}
+	}
+	for _, limit := range []int{12, 13, 21, 22, 172, 267, 268, 282} {
+		for _, n := range []int{limit - 12, limit - 11, 16 * (limit - 21), 16*(limit-21) + 1} {
+			if n > 0 && n <= MaxLongData {
+				f.Add([]byte{}, limit, false, false, bytes.Repeat([]byte{0x42}, n))
+			}
+		}
+	}
+	for _, limit := range []int{281, 282} {
+		f.Add([]byte{}, limit, true, false, bytes.Repeat([]byte{0x42}, 256))
+	}
+	for _, limit := range []int{267, 268, 269, 281} {
+		for _, n := range []int{254, 255} {
+			f.Add([]byte{}, limit, true, true, bytes.Repeat([]byte{0x42}, n))
 		}
 	}
 
-	f.Fuzz(func(t *testing.T, script []byte, size int, useLUDT bool, data []byte) {
+	f.Fuzz(func(t *testing.T, script []byte, size int, useLUDT, useXUDT bool, data []byte) {
 		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-		s, err := NewStack(StackConfig{PointCode: 2, UseLUDT: useLUDT, MaxReassemblies: 3, MaxReassemblyOctets: 600, MaxReassemblyOctetsPerPeer: 400,
+		s, err := NewStack(StackConfig{PointCode: 2, UseLUDT: useLUDT, UseXUDT: useXUDT, MaxReassemblies: 3, MaxReassemblyOctets: 600, MaxReassemblyOctetsPerPeer: 400,
 			ReassemblyTimeout: 10 * time.Second, Now: func() time.Time { return now }})
 		if err != nil {
 			t.Fatal(err)
@@ -85,24 +100,36 @@ func FuzzUnitdataTransfer(f *testing.F) {
 			effectiveSize = s.cfg.MaxMessageSize
 		}
 		req := UnitdataRequest{CalledPartyAddress: params.NewSSNAddress(8), CallingPartyAddress: params.NewSSNAddress(7), ProtocolClass: uint8(len(data) & 1), Data: data, DPC: 2, MaxMessageSize: size}
-		outbound, requestErr := s.Unitdata(req)
+		// Independent wire bounds for these two SSN-only addresses, with
+		// no importance or Z. Q.713 (03/01) Tables 11, 19, 21 give 12
+		// octets overhead for UDT, 14 for XUDT, 21 for segmented XUDT and 26 for LUDT
+		// with relay segmentation. The XUDT optional pointer reaches
+		// 255 - 8 = 247 data octets (§2.3). Q.714 (05/01) §4.1.1.1.2
+		// permits at most 16 segments.
+		var wantErr error
+		var wantType MsgType
+		singleXUDT := useXUDT && len(data) <= min(254, effectiveSize-14)
 		switch {
 		case len(data) == 0:
-			if !errors.Is(requestErr, ErrInvalidRequest) {
-				t.Fatalf("empty request: %v", requestErr)
-			}
+			wantErr = ErrInvalidRequest
 		case len(data) > MaxLongData:
-			if !errors.Is(requestErr, ErrSegmentation) {
-				t.Fatalf("long request: %v", requestErr)
-			}
+			wantErr = ErrSegmentation
 		case size != 0 && (size < minMessageSize || size > MaxBroadbandMessageSize):
-			if !errors.Is(requestErr, ErrInvalidRequest) {
-				t.Fatalf("N-UNITDATA maximum %d: %v, want ErrInvalidRequest", size, requestErr)
-			}
+			wantErr = ErrInvalidRequest
+		case singleXUDT:
+			wantType = MsgTypeXUDT
+		case !useXUDT && len(data) <= min(255, effectiveSize-12):
+			wantType = MsgTypeUDT
+		case useLUDT && len(data) <= effectiveSize-26:
+			wantType = MsgTypeLUDT
+		case len(data) <= 16*min(247, effectiveSize-21):
+			wantType = MsgTypeXUDT
 		default:
-			if requestErr != nil && !errors.Is(requestErr, ErrSegmentation) {
-				t.Fatalf("N-UNITDATA maximum %d: %v", size, requestErr)
-			}
+			wantErr = ErrSegmentation
+		}
+		outbound, requestErr := s.Unitdata(req)
+		if !errors.Is(requestErr, wantErr) {
+			t.Fatalf("N-UNITDATA %d octets, maximum %d: %v, want %v", len(data), size, requestErr, wantErr)
 		}
 		if requestErr != nil && len(outbound.Transfers) != 0 {
 			t.Fatal("failed request sent data")
@@ -120,6 +147,12 @@ func FuzzUnitdataTransfer(f *testing.F) {
 			m, err := ParseMessage(out.Data)
 			if err != nil {
 				t.Fatalf("outbound message: %v", err)
+			}
+			if m.MessageType() != wantType {
+				t.Fatalf("sent %s, want %s", m.MessageType(), wantType)
+			}
+			if x, ok := m.(*XUDT); ok && (x.Segmentation == nil) != singleXUDT {
+				t.Fatalf("XUDT for %d octets, maximum %d: want unsegmented %t", len(data), effectiveSize, singleXUDT)
 			}
 			if l, ok := m.(*LUDT); ok {
 				if !useLUDT || effectiveSize <= DefaultMaxMessageSize {
@@ -147,7 +180,7 @@ func FuzzUnitdataTransfer(f *testing.F) {
 				delivered = append(delivered, u)
 			}
 		}
-		if requestErr == nil {
+		if wantErr == nil {
 			if len(delivered) != 1 || !bytes.Equal(delivered[0].Data, data) || delivered[0].ProtocolClass != req.ProtocolClass || delivered[0].Segments != len(outbound.Transfers) {
 				t.Fatalf("round trip delivered %d indications for %d octets", len(delivered), len(data))
 			}
@@ -196,7 +229,7 @@ func FuzzUnitdataTransfer(f *testing.F) {
 					t.Fatal("a process is filed under another key")
 				case p.timer == nil || p.timer.index < 0:
 					t.Fatal("a process or record has no running timer")
-				case p.failed && p.data != nil:
+				case p.failed && (p.parts != nil || p.first.data != nil || p.octets != 0):
 					t.Fatal("a record of a failed message holds data")
 				case p.orphan && !p.failed:
 					t.Fatal("a process marked as having none")
@@ -205,10 +238,17 @@ func FuzzUnitdataTransfer(f *testing.F) {
 				default:
 					// A process, or the record that took its place.
 					slots++
-					octets += len(p.data)
-					peers[reassemblyPeer{ni: key.label.NI, opc: key.label.OPC}] += len(p.data)
-					if !p.failed && (len(p.data) > p.bound || len(p.data) > MaxLongData || p.firstLen > len(p.data)) {
-						t.Fatalf("process holds %d octets, first %d, bound %d", len(p.data), p.firstLen, p.bound)
+					held := 0
+					for _, part := range p.parts {
+						if len(part) == 0 || cap(part) != len(part) {
+							t.Fatalf("segment length %d, capacity %d", len(part), cap(part))
+						}
+						held += len(part)
+					}
+					octets += held
+					peers[reassemblyPeer{ni: key.label.NI, opc: key.label.OPC}] += held
+					if held != p.octets || held > p.segments*len(p.first.data) || held > MaxLongData {
+						t.Fatalf("process holds %d octets, accounted %d, first %d", held, p.octets, len(p.first.data))
 					}
 				}
 			}

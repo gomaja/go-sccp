@@ -142,7 +142,7 @@ func TestConnectionOutgoingEstablishment(t *testing.T) {
 			called := params.NewPointCodeAddress(2, 6)
 			var hop *params.HopCounter
 			if onGT {
-				gt, err := params.NewGlobalTitle1(params.NAIInternationalNumber, "1234")
+				gt, err := params.NewGlobalTitle4(0, params.NPISDNTelephony, params.NAIInternationalNumber, "1234")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -689,6 +689,62 @@ func TestConnectionReceivedERR(t *testing.T) {
 	}
 }
 
+// ITU-T Q.714 (05/01) §3.4. Hold the earlier clock sample outside the
+// mutex until a later event has already restarted the same timer.
+func TestConnectionOutOfOrderClockSamples(t *testing.T) {
+	for _, direction := range []string{"send", "receive"} {
+		t.Run(direction, func(t *testing.T) {
+			clock := new(coTestClock)
+			var pause atomic.Bool
+			sampled, resume := make(chan struct{}), make(chan struct{})
+			cfg := coTestConfig()
+			s, err := NewStack(StackConfig{PointCode: 1, Connection: cfg, Now: func() time.Time {
+				now := clock.now()
+				if pause.Swap(false) {
+					close(sampled)
+					<-resume
+				}
+				return now
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref, label := coTestEstablished(t, s)
+			dt := &DT1{DestinationLocalReference: ref, Data: []byte{1}}
+			in := TransferIndication{RoutingLabel: replyLabel(label), Data: must(dt.MarshalBinary())}
+			event := func() error {
+				if direction == "send" {
+					_, err := s.SendData(ref, []byte{1})
+					return err
+				}
+				if res := s.HandleTransfer(in); len(res.Indications) != 1 {
+					return fmt.Errorf("DT1: %+v", res)
+				}
+				return nil
+			}
+
+			pause.Store(true)
+			done := make(chan error)
+			go func() { done <- event() }()
+			<-sampled
+			clock.advance(time.Second)
+			later := event()
+			close(resume)
+			if earlier := <-done; earlier != nil || later != nil {
+				t.Fatalf("events: %v, %v", earlier, later)
+			}
+			c := s.conn.sections[ref]
+			timer, timeout := c.sendInactivity, cfg.InactivitySendTimeout
+			if direction == "receive" {
+				timer, timeout = c.receiveInactivity, cfg.InactivityReceiveTimeout
+			}
+			if want := clock.now().Add(timeout); !timer.deadline.Equal(want) {
+				t.Fatalf("inactivity deadline %v, want %v", timer.deadline, want)
+			}
+		})
+	}
+}
+
 // ITU-T Q.714 (05/01) §3.4 and ITU-T Q.713 (03/01) Table 18: sending
 // restarts T(ias), receiving restarts T(iar), and class 2 IT has zero sequence
 // and credit fields. Every transfer retains the original connection SLS.
@@ -1156,7 +1212,7 @@ func TestConnectionRequestErrorsExpireDueTimers(t *testing.T) {
 // trees may share mutable storage with a connection owned by the stack.
 func TestConnectionSnapshotsAndRequestStorageAreIndependent(t *testing.T) {
 	s, _ := coTestStack(t, StackConfig{Connection: coTestConfig()})
-	gt, err := params.NewGlobalTitle1(params.NAIInternationalNumber, "1234")
+	gt, err := params.NewGlobalTitle4(0, params.NPISDNTelephony, params.NAIInternationalNumber, "1234")
 	if err != nil {
 		t.Fatal(err)
 	}
