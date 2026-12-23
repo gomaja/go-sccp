@@ -3,7 +3,7 @@ module github.com/gomaja/go-sccp
 go 1.26
 
 require (
-	github.com/gomaja/go-pointcode v0.0.0-20261015102047-53f963a604bd
+	github.com/gomaja/go-pointcode v0.0.0-20261223025027-e7cf7a7d9bc4
 	github.com/google/go-cmp v0.7.0
 )
 
