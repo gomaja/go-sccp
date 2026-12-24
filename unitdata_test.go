@@ -232,6 +232,8 @@ func TestUnitdataRejectsInvalidRequests(t *testing.T) {
 		edit func(*sccp.UnitdataRequest)
 		want error
 	}{
+		{"reserved called SSN", func(r *sccp.UnitdataRequest) { r.CalledPartyAddress.SSN = 255 }, sccp.ErrInvalidRequest},
+		{"reserved calling SSN", func(r *sccp.UnitdataRequest) { r.CallingPartyAddress.SSN = 255 }, sccp.ErrInvalidRequest},
 		{"class 2", func(r *sccp.UnitdataRequest) { r.ProtocolClass = 2 }, sccp.ErrInvalidRequest},
 		{"no data", func(r *sccp.UnitdataRequest) { r.Data = nil }, sccp.ErrInvalidRequest},
 		{"3953 octets", func(r *sccp.UnitdataRequest) { r.Data = payload(3953) }, sccp.ErrSegmentation},
@@ -1819,4 +1821,147 @@ func TestConcurrentUse(t *testing.T) {
 	if delivered != 160 {
 		t.Fatalf("delivered %d of 160", delivered)
 	}
+}
+
+// Q.714 §§4.1.1.1.2 and 4.1.1.2.2 require one destination and one
+// in-sequence delivery option for the whole message.
+func TestReassemblyConflictingSegments(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*sccp.XUDT)
+	}{
+		{"subsystem", func(x *sccp.XUDT) { x.CalledPartyAddress.SSN++ }},
+		{"point code", func(x *sccp.XUDT) { x.CalledPartyAddress = params.NewPointCodeAddress(pcB, 8) }},
+		{"title", func(x *sccp.XUDT) { x.CalledPartyAddress.GlobalTitle.AddressInformation[0]++ }},
+		{"delivery option", func(x *sccp.XUDT) { x.Segmentation.InSequenceDelivery = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newClock()
+			s := newStack(t, clock, pcB, sccp.StackConfig{MaxReassemblyOctets: 300}, 8, 9)
+			req := request(payload(300))
+			gt, err := params.NewGlobalTitle4(0, params.NPISDNTelephony, params.NAIInternationalNumber, "4479")
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.CalledPartyAddress = params.NewGlobalTitleAddress(gt, 8)
+			sender := newStack(t, clock, pcA, sccp.StackConfig{})
+			tr := mustUnitdata(t, sender, req)
+			x := segmentsOf(t, tr)
+			deliver(s, tr[0])
+			tc.change(x[1])
+			in := segmentTransfer(t, x[1])
+			in.RoutingLabel = tr[1].RoutingLabel
+			failedReassembly(t, s.HandleTransfer(in), x[0], tr[0].RoutingLabel)
+			if r := deliver(s, tr[1]); len(r.Indications)+len(r.Transfers) != 0 {
+				t.Fatal("late segment delivered or returned a second time")
+			}
+			onlyUnitdata(t, deliver(s, mustUnitdata(t, sender, req)...))
+		})
+	}
+}
+
+func TestSegmentRequiresClassOne(t *testing.T) {
+	for _, m := range []sccp.Message{
+		&sccp.XUDT{ProtocolClass: params.ProtocolClass{Class: 1}, HopCounter: 15, CalledPartyAddress: ssn8, CallingPartyAddress: ssn7, Data: []byte{1}, Segmentation: &params.Segmentation{FirstSegment: true, RemainingSegments: 1}},
+		&sccp.LUDT{ProtocolClass: params.ProtocolClass{Class: 1}, HopCounter: 15, CalledPartyAddress: ssn8, CallingPartyAddress: ssn7, Data: []byte{1}, Segmentation: &params.Segmentation{FirstSegment: true, RemainingSegments: 1}},
+	} {
+		s := newStack(t, newClock(), pcB, sccp.StackConfig{}, 8)
+		in := segmentTransfer(t, m)
+		in.Data[1] = 0x80 // Class 0 with return requested, Q.713 §3.6.
+		r := s.HandleTransfer(in)
+		_, pending := s.NextTimeout()
+		if pending || len(r.Indications)+len(r.Transfers) != 0 || len(r.Discards) != 1 || !errors.Is(r.Discards[0].Reason, sccp.ErrSyntax) {
+			t.Errorf("%s class 0 segment: pending=%v, result=%+v", m.MessageType(), pending, r)
+		}
+	}
+}
+
+// Q.713 Tables 12, 20 and 22 require at least one returned data octet.
+func TestEmptyServiceData(t *testing.T) {
+	for _, wire := range []string{
+		"0a 04 03 05 07 024208 024207 00",
+		"12 04 0f 04 06 08 00 024208 024207 00",
+		"14 04 0f 0700 0800 0900 0000 024208 024207 0000",
+	} {
+		s := newStack(t, newClock(), pcB, sccp.StackConfig{}, 8)
+		r := s.HandleTransfer(sccp.TransferIndication{Data: unhex(t, wire)})
+		if len(r.Indications)+len(r.Transfers) != 0 || len(r.Discards) != 1 || !errors.Is(r.Discards[0].Reason, sccp.ErrSyntax) {
+			t.Errorf("empty service data %s: %+v", wire, r)
+		}
+	}
+}
+
+// Q.713 §5.1 and Q.714 §5.1 specify the service used to originate SCMG.
+func TestManagementEnvelope(t *testing.T) {
+	s := newStack(t, newClock(), pcA, sccp.StackConfig{})
+	req := request([]byte{1, 6, 1, 1, 0})
+	req.CalledPartyAddress = params.NewSSNAddress(sccp.SCMGSubsystemNumber)
+	req.CallingPartyAddress = req.CalledPartyAddress
+	req.ProtocolClass, req.ReturnOnError = 0, false
+	mustUnitdata(t, s, req)
+	for _, change := range []func(*sccp.UnitdataRequest){
+		func(r *sccp.UnitdataRequest) { r.ProtocolClass = 1 },
+		func(r *sccp.UnitdataRequest) { r.ReturnOnError = true },
+		func(r *sccp.UnitdataRequest) { r.CallingPartyAddress = ssn7 },
+		func(r *sccp.UnitdataRequest) { r.CallingPartyAddress.RouteOnSSN = false },
+	} {
+		other := req
+		change(&other)
+		if r, err := s.Unitdata(other); !errors.Is(err, sccp.ErrInvalidRequest) || len(r.Transfers) != 0 {
+			t.Errorf("accepted SCMG envelope %+v: %v", other, err)
+		}
+	}
+}
+
+// Q.714 §2.3.1 item 2 routes directly on SSN even if the address carries a GT.
+func TestRouteOnSSNSkipsTranslation(t *testing.T) {
+	s := newStack(t, newClock(), pcB, sccp.StackConfig{LocalGlobalTitle: func(params.PartyAddress) bool {
+		t.Error("unnecessary global title translation")
+		return false
+	}}, 8)
+	called := ssn8
+	gt, err := params.NewGlobalTitle4(0, params.NPISDNTelephony, params.NAIInternationalNumber, "4479")
+	if err != nil {
+		t.Fatal(err)
+	}
+	called.GlobalTitle = gt
+	m := &sccp.UDT{CalledPartyAddress: called, CallingPartyAddress: ssn7, Data: []byte{1}}
+	onlyUnitdata(t, s.HandleTransfer(encodeUnitdata(t, m)))
+}
+
+// Q.714 §§4.1.1.2.1, 4.1.1.2.3.2 and 4.2. At the deadline the timer
+// wins, even if a transfer acquires the lock before the timer driver.
+func TestReassemblyAtDeadlineConcurrent(t *testing.T) {
+	clock := newClock()
+	sender := newStack(t, clock, pcA, sccp.StackConfig{})
+	s := newStack(t, clock, pcB, sccp.StackConfig{MaxReassemblies: 1, MaxReassemblyOctets: 300}, 8)
+	tr := mustUnitdata(t, sender, request(payload(300)))
+	deliver(s, tr[0])
+	clear(tr[0].Data)
+	deadline := clock.Now().Add(sccp.DefaultReassemblyTimeout)
+	clock.Advance(-time.Minute)
+	s.HandleTimeout()
+	if next, ok := s.NextTimeout(); !ok || !next.Equal(deadline) {
+		t.Fatalf("deadline after a clock step: %v, %v", next, ok)
+	}
+	clock.Advance(time.Minute + sccp.DefaultReassemblyTimeout)
+	var wg sync.WaitGroup
+	var timeout, transfer sccp.Result
+	wg.Go(func() { timeout = s.HandleTimeout() })
+	wg.Go(func() { transfer = deliver(s, tr[1]) })
+	wg.Wait()
+	if len(timeout.Indications)+len(transfer.Indications) != 0 || len(timeout.Transfers)+len(transfer.Transfers) != 1 {
+		t.Fatalf("expiry and delivery: %+v, %+v", timeout, transfer)
+	}
+	result := transfer
+	if len(timeout.Transfers) != 0 {
+		result = timeout
+	}
+	failedReassembly(t, result, tr[0].Message.(*sccp.XUDT), tr[0].RoutingLabel)
+	clock.Advance(sccp.DefaultReassemblyTimeout)
+	s.HandleTimeout()
+	if next, ok := s.NextTimeout(); ok {
+		t.Fatalf("stale failure record expires at %v", next)
+	}
+	onlyUnitdata(t, deliver(s, mustUnitdata(t, sender, request(payload(300)))...))
 }

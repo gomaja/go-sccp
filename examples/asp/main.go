@@ -21,9 +21,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -65,15 +67,26 @@ func main() {
 	flag.TextVar(&ni, "ni", pointcode.NIInternational, "MTP network indicator of the messages this node originates: international, international-spare, national or national-reserved (ITU-T Q.704 §14.2.2).")
 	flag.Parse()
 
+	// Validate before narrowing flags to Q.713 §§3.4.2.1, 3.4.2.2 and
+	// 3.6 fields and the RFC 4666 §3.3.1 routing context.
+	switch {
+	case *opc > params.MaxPointCode || *dpc > params.MaxPointCode:
+		log.Fatal("Point codes must fit in 14 bits")
+	case *class > 1:
+		log.Fatal("Connectionless protocol class must be 0 or 1")
+	case uint64(*rc) > 0xffffffff:
+		log.Fatal("Routing context must fit in 32 bits")
+	}
+
 	payload, err := hex.DecodeString(*data)
 	if err != nil {
 		log.Fatalf("Invalid -data: %s", err)
 	}
-	called, err := address(*calledGT, uint8(*calledSSN))
+	called, err := address(*calledGT, *calledSSN)
 	if err != nil {
 		log.Fatalf("Invalid called address: %s", err)
 	}
-	calling, err := address(*callingGT, uint8(*callingSSN))
+	calling, err := address(*callingGT, *callingSSN)
 	if err != nil {
 		log.Fatalf("Invalid calling address: %s", err)
 	}
@@ -90,7 +103,7 @@ func main() {
 	}
 	// The calling subsystem receives the N-NOTICE indications of returned
 	// messages.
-	stack.RegisterSubsystem(uint8(*callingSSN))
+	stack.RegisterSubsystem(calling.SSN)
 
 	asKey := m3ua.ASKey{NetworkAppearance: 0, NetworkAppearanceSet: true, RoutingContext: uint32(*rc), RoutingContextSet: true}
 	peer := m3ua.SGPIdentity{SignallingGateway: "sg", SignallingGatewayProcess: "sgp"}
@@ -157,10 +170,11 @@ func main() {
 			transfer(signals, endpoint, tr)
 		}
 	}
-	go stack.RunTimers(signals, send)
-	go func() {
+	var workers sync.WaitGroup
+	workers.Go(func() { stack.RunTimers(signals, send) })
+	workers.Go(func() {
 		for {
-			message, err := association.ReadData(lifetime)
+			message, err := association.ReadData(signals)
 			if err != nil {
 				return
 			}
@@ -170,7 +184,7 @@ func main() {
 				Data:         pd.Data,
 			}))
 		}
-	}()
+	})
 
 	for i := range *count {
 		if signals.Err() != nil {
@@ -202,8 +216,10 @@ func main() {
 	case <-signals.Done():
 	}
 
-	// RFC 4666 Section 4.9 option (a): ASP Inactive and ASP Down before the
-	// association goes.
+	// Stop dispatch before ASP Inactive and ASP Down (RFC 4666 §4.9,
+	// option a). The association stays live for the acknowledgements.
+	stopSignals()
+	workers.Wait()
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := association.ShutdownContext(shutdown); err != nil {
@@ -213,15 +229,28 @@ func main() {
 
 // address returns a global title address routed on GT, or an SSN-only
 // address routed on SSN when digits is empty.
-func address(digits string, ssn uint8) (params.PartyAddress, error) {
+func address(digits string, ssn uint) (params.PartyAddress, error) {
+	if ssn > 254 {
+		return params.PartyAddress{}, fmt.Errorf("SSN %d outside 0 to 254", ssn)
+	}
 	if digits == "" {
-		return params.NewSSNAddress(ssn), nil
+		return params.NewSSNAddress(uint8(ssn)), nil
+	}
+	// These flags select international E.164 numbers (Q.713 Figure 8,
+	// ITU-T E.164 (02/26) §§6.1 and 6.2.1).
+	if len(digits) > 15 {
+		return params.PartyAddress{}, errors.New("E.164 number exceeds 15 digits")
+	}
+	for _, d := range digits {
+		if d < '0' || d > '9' {
+			return params.PartyAddress{}, errors.New("E.164 number must use decimal digits")
+		}
 	}
 	gt, err := params.NewGlobalTitle4(0, params.NPISDNTelephony, params.NAIInternationalNumber, digits)
 	if err != nil {
 		return params.PartyAddress{}, err
 	}
-	return params.NewGlobalTitleAddress(gt, ssn), nil
+	return params.NewGlobalTitleAddress(gt, uint8(ssn)), nil
 }
 
 // transfer sends one SCCP message as M3UA DATA in the network the stack

@@ -23,6 +23,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 
 	"github.com/gomaja/go-m3ua"
@@ -43,6 +44,17 @@ func main() {
 		maxMessage = flag.Int("max-message-size", sccp.DefaultMaxMessageSize, "Largest SCCP message to send, in octets.")
 	)
 	flag.Parse()
+
+	// Q.713 §§3.4.2.1 and 3.4.2.2, RFC 4666 §3.3.1. SSN 0 is
+	// unknown and 255 is reserved for expansion.
+	switch {
+	case *pc > params.MaxPointCode:
+		log.Fatal("Point code must fit in 14 bits")
+	case *ssn == 0 || *ssn > 254:
+		log.Fatal("Local SSN must be in the range 1 to 254")
+	case uint64(*rc) > 0xffffffff:
+		log.Fatal("Routing context must fit in 32 bits")
+	}
 
 	stack, err := sccp.NewStack(sccp.StackConfig{PointCode: uint32(*pc), MaxMessageSize: *maxMessage})
 	if err != nil {
@@ -81,9 +93,12 @@ func main() {
 
 	// Reassembly timer expiries return XUDTS messages, distributed like the
 	// other messages the stack sends.
-	go stack.RunTimers(ctx, func(res sccp.Result) { deliver(stack, listener, as, res) })
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		stack.RunTimers(ctx, func(res sccp.Result) { deliver(stack, listener, as, res) })
+	})
 
-	go func() {
+	workers.Go(func() {
 		for {
 			association, err := listener.Accept(ctx)
 			if err != nil {
@@ -96,13 +111,14 @@ func main() {
 				return
 			}
 			log.Printf("Associated with %s", association.RemoteAddr())
-			go serve(ctx, stack, listener, as, association)
+			workers.Go(func() { serve(ctx, stack, listener, as, association) })
 		}
-	}()
+	})
 	<-ctx.Done()
 	if err := endpoint.Close(); err != nil {
 		log.Printf("Failed to close the M3UA endpoint: %s", err)
 	}
+	workers.Wait()
 }
 
 func serve(ctx context.Context, stack *sccp.Stack, listener *m3ua.Listener, as m3ua.ASKey, association *m3ua.Association) {

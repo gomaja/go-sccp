@@ -36,6 +36,15 @@ func benchmarkMessage(b *testing.B, name string, m sccp.Message, options sccp.Ma
 			}
 		}
 	})
+	b.Run(name+"/Marshal", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(wire)))
+		for b.Loop() {
+			if _, err := options.Marshal(m); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 	b.Run(name+"/Append", func(b *testing.B) {
 		buf := make([]byte, 0, len(wire))
 		b.ReportAllocs()
@@ -96,6 +105,15 @@ func BenchmarkCodec(b *testing.B) {
 		var got sccp.SCMG
 		for b.Loop() {
 			if err := got.UnmarshalBinary(wire); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("SCMGSSC/MarshalBinary", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(wire)))
+		for b.Loop() {
+			if _, err := scmg.MarshalBinary(); err != nil {
 				b.Fatal(err)
 			}
 		}
