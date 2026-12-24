@@ -5,7 +5,7 @@ message and parameter codecs of ITU-T Q.713 and the end-node procedures of
 ITU-T Q.714. This ledger records the documents the code follows, how each rule
 is applied, and what is deliberately out of scope.
 
-Last verified: 2026-11-07.
+Last full review on 2026-11-07. Q.713, Q.714 and Q.715 rechecked on 2026-12-24.
 
 ## Normative SCCP Baseline
 
@@ -57,7 +57,7 @@ field; the congestion and SCCP management procedures are not implemented.
 The decoder accepts what a receiver is required to accept:
 
 - gaps between parameters, parameters in an order different from their
-  pointers, overlapping parameters and octets after the last parameter
+  pointers and octets after the last parameter
   (Q.713 §1.4, Q.714 §1.1.4.5);
 - optional parameters it does not recognise for the message type, kept as raw
   parameters and encoded again unchanged (Q.714 §1.1.4.2), except one named
@@ -68,13 +68,17 @@ The decoder accepts what a receiver is required to accept:
 - the calling party address consisting of the address indicator alone
   (Q.713 §3.5);
 - messages of any size, and parameter contents outside the length limits of
-  the message tables: a UDT of 271 octets, an empty data parameter, 129 octets
+  the message tables: a UDT of 271 octets, an empty mandatory data parameter, 129 octets
   of CR data.
 
 It rejects: truncated messages, a mandatory pointer that is zero or points into
 the pointers, a parameter running past the end of the message, a malformed
 recognised parameter, a recognised optional parameter that appears twice and a
-message type code that does not match. Decoded values never alias the input.
+message type code that does not match. The construction checks include
+overlapping parameter spans (Q.714 §3.8.3.3 b4, §§3.8.4 and 4.3), an optional
+address without address elements in CR, CC or CREF, and an empty optional
+data parameter in those messages or RLSD (Q.713 Tables 3 to 6). Decoded
+values never alias the input.
 
 ## Encoding (conservative)
 
@@ -110,7 +114,12 @@ its field. Nothing is masked, wrapped or truncated. The encoder refuses:
 Global title address information is carried as transmitted, so that addresses
 received from peers can be returned unchanged; the constructors
 `params.NewGlobalTitle1`, `NewGlobalTitle3` and `NewGlobalTitle4` produce
-Figure 8 BCD. A message decoded from the output of a successful encoding is
+Figure 8 BCD and allow at most 506, 504 and 502 digits respectively for GTI 1,
+3 and 4 with the indicator alone (Q.713 §2.2). The point code, SSN and
+numbering plan can reduce that budget. `params.PartyAddress.MarshalLen` counts
+the address contents without the length indicator and performs no validation.
+
+A message decoded from the output of a successful encoding is
 equal to the encoded message, with nil and empty slices equivalent.
 
 ## Procedures
@@ -136,6 +145,9 @@ fits.
 
 ### Originating requests
 
+- The stack refuses SSN 255, reserved for expansion (Q.713 §3.4.2.2).
+  An N-UNITDATA request using SSN 1 must route on SSN 1 at both ends
+  and use class 0 without return on error (Q.713 §5.1, Q.714 §5.1).
 - N-UNITDATA and N-CONNECT requests are refused when the called party
   address breaks §2.2.2.1: routed on SSN, it must carry a subsystem number
   other than 0 (item 2; §3.8.3.3 b6); with SSN 0 or none it must carry a
@@ -153,7 +165,8 @@ fits.
 
 ### Routing at the end node (Q.714 §2.3.1)
 
-- Route on SSN with a subsystem number other than 0: local delivery. SSN 0 with
+- Route on SSN with a subsystem number other than 0: local delivery without
+  consulting `LocalGlobalTitle`, even when the address has a GT. SSN 0 with
   a global title goes to translation (§2.2.2.1 item 2); SSN 0 without one is
   discarded (§2.2.2.1 item 4).
 - Route on GT: the hop counter is decremented and a value of zero is a hop
@@ -173,6 +186,8 @@ fits.
 
 ### Connectionless (Q.714 §4)
 
+- The stack discards empty returned data and segments that travel in a
+  class other than 1 (§§4.1.1.1.2 and 4.3, Q.713 Tables 12, 20 and 22).
 - User data that fits one message goes in a UDT, or an XUDT when an importance
   is requested or the stack is configured for XUDT.
 - With `StackConfig.UseLUDT`, user data that no UDT or XUDT carries goes in
@@ -221,7 +236,8 @@ fits.
   first segment, its segmentation parameter unchanged (§4.1.1.2.3), when any
   segment of the process asked for return:
   - error in message transport (§4.1.1.2.3.2): an out-of-sequence or
-    duplicated segment, a segment with no process, a new first segment for a
+    duplicated segment, a changed called address or in-sequence option
+    (§4.1.1.1.2), a segment with no process, a new first segment for a
     busy reference (the new message is returned and the old segments are
     discarded, §4.1.1.2.1), a total above the first segment's length times the
     number of segments, and the expiry of T(reassembly) (15 seconds by

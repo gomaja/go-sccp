@@ -490,7 +490,10 @@ func (s *Stack) HandleTransfer(ind TransferIndication) Result {
 	}
 	local := true
 	if routingErr == nil && err == nil && s.cfg.LocalGlobalTitle != nil {
-		if called, ok := calledAddress(m); ok && called.GlobalTitle != nil {
+		// Q.714 §§2.2.2.1 and 2.3.1. An SSN of zero falls back to GT
+		// translation. A known SSN routed on SSN bypasses translation.
+		if called, ok := calledAddress(m); ok && called.GlobalTitle != nil &&
+			(!called.RouteOnSSN || (called.HasSSN && called.SSN == 0)) {
 			// A copy: the callback must not reach the message the stack keeps.
 			local = s.cfg.LocalGlobalTitle(called.Clone())
 		}

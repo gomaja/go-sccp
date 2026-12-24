@@ -5,6 +5,7 @@
 package sccp
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -89,7 +90,11 @@ func (s *Stack) Unitdata(req UnitdataRequest) (Result, error) {
 	if err != nil {
 		return res, err
 	}
-	res.Transfers = append(res.Transfers, transfers...)
+	if len(res.Transfers) == 0 {
+		res.Transfers = transfers
+	} else {
+		res.Transfers = append(res.Transfers, transfers...)
+	}
 	return res, nil
 }
 
@@ -116,6 +121,14 @@ func (s *Stack) unitdata(now time.Time, req UnitdataRequest) ([]TransferRequest,
 	}
 	if err := checkNetworkAddress(s.cfg.NetworkIndicator, &req.CallingPartyAddress, "calling"); err != nil {
 		return nil, err
+	}
+	// Q.713 §5.1 and Q.714 §5.1. Management traffic is exchanged
+	// between SCMG subsystems, using class 0 with no return option.
+	calledSCMG := req.CalledPartyAddress.HasSSN && req.CalledPartyAddress.SSN == SCMGSubsystemNumber
+	callingSCMG := req.CallingPartyAddress.HasSSN && req.CallingPartyAddress.SSN == SCMGSubsystemNumber
+	if (calledSCMG || callingSCMG) && (calledSCMG != callingSCMG || !req.CalledPartyAddress.RouteOnSSN ||
+		!req.CallingPartyAddress.RouteOnSSN || req.ProtocolClass != 0 || req.ReturnOnError) {
+		return nil, fmt.Errorf("%w: SCMG requires SSN routing on SSN 1 at both ends, class 0 and no return option", ErrInvalidRequest)
 	}
 	// Q.713 (03/01) §3.5 and Q.714 (05/01) §4.2 swap the addresses on
 	// return. LocalGlobalTitle can recognize a GT but cannot supply an SSN.
@@ -152,10 +165,17 @@ func (s *Stack) unitdata(now time.Time, req UnitdataRequest) ([]TransferRequest,
 		return nil, fmt.Errorf("%w: destination point code %d exceeds %d", ErrInvalidRequest, dpc, params.MaxPointCode)
 	}
 	limits := MarshalOptions{MaxMessageSize: messageSize}
-	single, wire := s.singleMessage(req, limits)
-	// Q.714 (05/01) §4.1.1.1.1 leaves segmentation at Z to local policy.
+	// Q.714 §4.1.1.1.1. A local threshold can rule out a single
+	// message before any copying. With UseLUDT we still need to distinguish
+	// a threshold decision from a UDT or XUDT that cannot fit.
 	z := s.cfg.SegmentationThreshold
-	unsegmented := single != nil && (z == 0 || len(req.Data) <= z)
+	withinThreshold := z == 0 || len(req.Data) <= z
+	var single Message
+	var wire []byte
+	if withinThreshold || s.cfg.UseLUDT {
+		single, wire = s.singleMessage(req, limits)
+	}
+	unsegmented := single != nil && withinThreshold
 	// Q.713 (03/01) §3.5, Q.714 (05/01) §§2.7.1, 4.2. A return swaps
 	// the addresses. Every segment needs an unambiguous caller, including
 	// segments that a relay may make from an LUDT (§4.1.1.1.2).
@@ -168,7 +188,15 @@ func (s *Stack) unitdata(now time.Time, req UnitdataRequest) ([]TransferRequest,
 	if unsegmented {
 		return []TransferRequest{{RoutingLabel: label, Message: single, Data: wire}}, nil
 	}
-	if s.cfg.UseLUDT && single == nil {
+	// All address contents and fixed fields are already validated. Check
+	// Table 21 before cloning the data or freezing a relay reference.
+	addresses := len(called) + len(calling)
+	if s.cfg.UseLUDT && single == nil && len(called) <= params.MaxVariableLength && len(calling) <= params.MaxVariableLength &&
+		unitdataLen(MsgTypeLUDT, addresses, len(req.Data), optionalLen(true, req.Importance != nil, nil)) <= messageSize {
+		ref, err := s.allocateSegmentationReference(now)
+		if err != nil {
+			return nil, err
+		}
 		l := &LUDT{
 			ProtocolClass:       params.ProtocolClass{Class: req.ProtocolClass, ReturnOnError: req.ReturnOnError},
 			HopCounter:          s.cfg.HopCounter,
@@ -179,25 +207,16 @@ func (s *Stack) unitdata(now time.Time, req UnitdataRequest) ([]TransferRequest,
 			// A relay may segment it: Q.713 (03/01) Table 21 Note 1;
 			// Q.714 (05/01) §4.1.1.1.2, last item. Keep the requested
 			// class, which the relay copies into the in-sequence option.
-			Segmentation: &params.Segmentation{FirstSegment: true, InSequenceDelivery: req.ProtocolClass == 1},
+			Segmentation: &params.Segmentation{FirstSegment: true, InSequenceDelivery: req.ProtocolClass == 1, LocalReference: ref},
 		}
-		if _, err := limits.Marshal(l); err == nil {
-			// The reference does not change the size. Freeze one only when
-			// the LUDT fits, as for a segmented message (§4.1.1.1.2).
-			ref, err := s.allocateSegmentationReference(now)
-			if err != nil {
-				return nil, err
-			}
-			l.Segmentation.LocalReference = ref
-			b, err := limits.Marshal(l)
-			if err != nil {
-				return nil, fmt.Errorf("%w: LUDT: %w", ErrSegmentation, err)
-			}
-			return []TransferRequest{{RoutingLabel: label, Message: l, Data: b}}, nil
+		b, err := limits.Marshal(l)
+		if err != nil {
+			return nil, fmt.Errorf("%w: LUDT: %w", ErrSegmentation, err)
 		}
+		return []TransferRequest{{RoutingLabel: label, Message: l, Data: b}}, nil
 	}
 
-	capacity := segmentCapacity(len(called)+len(calling), req.Importance != nil, messageSize)
+	capacity := segmentCapacity(addresses, req.Importance != nil, messageSize)
 	if z != 0 {
 		capacity = min(capacity, z)
 	}
@@ -214,7 +233,17 @@ func (s *Stack) unitdata(now time.Time, req UnitdataRequest) ([]TransferRequest,
 	}
 
 	transfers := make([]TransferRequest, 0, n)
-	for i, chunk := range splitSegments(req.Data, n) {
+	// Q.714 §4.1.1.1.2. Put the longer segments first, copying each
+	// payload once into its own exact-length buffer.
+	q, r := len(req.Data)/n, len(req.Data)%n
+	off := 0
+	for i := range n {
+		size := q
+		if i < r {
+			size++
+		}
+		chunk := clone(req.Data[off : off+size])
+		off += size
 		x := &XUDT{
 			ProtocolClass:       params.ProtocolClass{Class: 1, ReturnOnError: req.ReturnOnError && i == 0},
 			HopCounter:          s.cfg.HopCounter,
@@ -273,31 +302,11 @@ func segmentCapacity(addressOctets int, importance bool, messageSize int) int {
 	// three length indicators, the addresses and the optional part.
 	const fixed = 3 + 4
 	variable := 3 + addressOctets
-	optional := 6 + 1 // segmentation and end of optional parameters
-	if importance {
-		optional += 3
-	}
+	optional := optionalLen(true, importance, nil)
 	// §2.3. The final pointer starts at its own octet and spans all
 	// mandatory variable parameters. If it fits, so do the other pointers.
 	const maxPointer = 1<<8 - 1
-	return max(0, min(maxXUDTData, maxPointer-1-variable, messageSize-fixed-variable-optional))
-}
-
-// splitSegments splits data into n segments as equal as possible, the longer
-// ones first.
-func splitSegments(data []byte, n int) [][]byte {
-	q, r := len(data)/n, len(data)%n
-	out := make([][]byte, n)
-	off := 0
-	for i := range out {
-		size := q
-		if i < r {
-			size++
-		}
-		out[i] = clone(data[off : off+size])
-		off += size
-	}
-	return out
+	return max(0, min(maxSegmentData, maxPointer-1-variable, messageSize-fixed-variable-optional))
 }
 
 func cloneImportance(i *params.Importance) *params.Importance {
@@ -323,7 +332,14 @@ func checkCalledAddress(ni pointcode.NetworkIndicator, a params.PartyAddress) er
 // (05/01) §2.7.2. On the international network an unknown SSN is
 // encoded as zero. Any GT carried across the boundary uses GTI 4.
 func checkNetworkAddress(ni pointcode.NetworkIndicator, a *params.PartyAddress, role string) error {
-	if a == nil || !international(ni) {
+	if a == nil {
+		return nil
+	}
+	// Q.713 §3.4.2.2 reserves 255 for SSN expansion in both networks.
+	if a.HasSSN && a.SSN == 255 {
+		return fmt.Errorf("%w: reserved %s party SSN 255", ErrInvalidRequest, role)
+	}
+	if !international(ni) {
 		return nil
 	}
 	switch {
@@ -361,7 +377,8 @@ func checkImportance(i *params.Importance) error {
 	if i == nil {
 		return nil
 	}
-	if _, err := i.MarshalBinary(); err != nil {
+	var b [1]byte
+	if _, err := i.AppendBinary(b[:0]); err != nil {
 		return fmt.Errorf("%w: importance: %w", ErrInvalidRequest, err)
 	}
 	return nil
@@ -529,6 +546,11 @@ func (s *Stack) handleUnitdata(now time.Time, label RoutingLabel, m Message, loc
 	case u.class.Class > 1:
 		res.discardUnitdata(&u, fmt.Errorf("%w: protocol class %d in a connectionless message", ErrSyntax, u.class.Class))
 		return
+	case segmented(u.segmentation) && u.class.Class != 1:
+		// Q.714 §§4.1.1.1.2, 4.1.1.2.2 and 4.3. The user's class is
+		// in the C bit. Every segment travels as class 1.
+		res.discardUnitdata(&u, fmt.Errorf("%w: segment with protocol class %d", ErrSyntax, u.class.Class))
+		return
 	case len(u.data) == 0:
 		// The data parameter carries at least one octet (ITU-T Q.713 (03/01)
 		// Tables 11, 19 and 21); an empty one is a construction error (Q.714
@@ -547,8 +569,7 @@ func (s *Stack) handleUnitdata(now time.Time, label RoutingLabel, m Message, loc
 		return
 	}
 
-	seg := u.segmentation
-	if seg != nil && (!seg.FirstSegment || seg.RemainingSegments != 0) {
+	if segmented(u.segmentation) {
 		s.reassemble(now, &u, ssn, res)
 		return
 	}
@@ -699,6 +720,11 @@ func (s *Stack) handleService(label RoutingLabel, m Message, local bool, res *Re
 		n.ReasonForReturn, n.CalledPartyAddress, n.CallingPartyAddress, n.Data = m.ReturnCause, m.CalledPartyAddress, m.CallingPartyAddress, m.Data
 		n.Importance, n.Segmentation, hop = m.Importance, m.Segmentation, m.HopCounter
 	}
+	// Q.713 Tables 12, 20 and 22, Q.714 §§3.8.3.3 b1 and 4.3.
+	if len(n.Data) == 0 {
+		res.discard(label, n.MessageType, fmt.Errorf("%w: no returned user data", ErrSyntax))
+		return
+	}
 	ssn, cause, verdict, reason := route(n.CalledPartyAddress, hop, n.MessageType != MsgTypeUDTS, local)
 	switch verdict {
 	case routeDiscard:
@@ -743,7 +769,6 @@ type reassemblyKey struct {
 type reassembly struct {
 	key   reassemblyKey
 	first unitdata // first.data shares the first entry in parts
-	ssn   uint8
 
 	segments      int // number announced by the first segment
 	parts         [][]byte
@@ -773,12 +798,30 @@ func (s *Stack) segmentHash(u *unitdata) uint64 {
 	return h.Sum64()
 }
 
+// sameAddress compares decoded elements, ignoring storage identity and
+// spare bits (Q.714 §1.1.4.4). The GT address information is variable length.
+func sameAddress(a, b params.PartyAddress) bool {
+	ga, gb := a.GlobalTitle, b.GlobalTitle
+	a.GlobalTitle, b.GlobalTitle = nil, nil
+	if a != b {
+		return false
+	}
+	if ga == nil || gb == nil {
+		return ga == gb
+	}
+	return ga.Indicator == gb.Indicator && ga.TranslationType == gb.TranslationType &&
+		ga.NumberingPlan == gb.NumberingPlan && ga.EncodingScheme == gb.EncodingScheme &&
+		ga.NatureOfAddress == gb.NatureOfAddress && ga.OddDigits == gb.OddDigits &&
+		bytes.Equal(ga.AddressInformation, gb.AddressInformation)
+}
+
 // reassemble runs ITU-T Q.714 (05/01) §4.1.1.2 for a segment. The subsystem
 // is checked for every segment (§2.3.1 item 2 b)): a segment for an
 // unavailable subsystem cannot be delivered, and neither can the message it
 // belongs to.
 func (s *Stack) reassemble(now time.Time, u *unitdata, ssn uint8, res *Result) {
-	calling, err := u.calling.MarshalBinary()
+	var address [params.MaxVariableLength]byte
+	calling, err := u.calling.AppendBinary(address[:0])
 	if err != nil {
 		res.discardUnitdata(u, fmt.Errorf("%w: calling party address for reference %#06x: %w", ErrReassembly, u.segmentation.LocalReference, err))
 		return
@@ -838,7 +881,6 @@ func (s *Stack) reassemble(now time.Time, u *unitdata, ssn uint8, res *Result) {
 		p = &reassembly{
 			key:           key,
 			first:         *u,
-			ssn:           ssn,
 			segments:      segments,
 			parts:         make([][]byte, 1, segments),
 			octets:        len(u.data),
@@ -869,6 +911,13 @@ func (s *Stack) reassemble(now time.Time, u *unitdata, ssn uint8, res *Result) {
 	total := p.octets + len(u.data)
 	expected := p.segments - len(p.parts) - 1
 	switch {
+	case !sameAddress(p.first.called, u.called) || seg.InSequenceDelivery != p.first.segmentation.InSequenceDelivery:
+		// Q.714 §§4.1.1.1.2 and 4.1.1.2.2. Neither field is part of the
+		// lookup key. Treat a conflict as corruption (§4.1.1.2.3.2).
+		reason := fmt.Errorf("%w: conflicting destination or delivery option for reference %#06x", ErrReassembly, key.reference)
+		s.failReassembly(now, p, params.ReturnCauseErrorInMessageTransport, reason, res)
+		res.discardUnitdata(u, reason)
+		return
 	case int(seg.RemainingSegments) != expected:
 		// §4.1.1.2.2: out of sequence or duplicate: return, discard.
 		s.failReassembly(now, p, params.ReturnCauseErrorInMessageTransport,

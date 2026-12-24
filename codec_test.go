@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
@@ -127,7 +128,7 @@ func TestVectors(t *testing.T) {
 			}
 			// The maximum message size applies to the message, not to what
 			// the buffer already holds.
-			appended, err = v.msg.AppendBinary(bigPrefix[:len(bigPrefix):len(bigPrefix)])
+			appended, err = v.msg.AppendBinary(slices.Clip(bigPrefix))
 			if err != nil || !bytes.Equal(appended[len(bigPrefix):], want) {
 				t.Fatalf("AppendBinary after %d octets = %v", len(bigPrefix), err)
 			}
@@ -294,6 +295,17 @@ func TestDecodeRejectsMalformed(t *testing.T) {
 		name string
 		wire string
 	}{
+		// Q.714 §3.8.3.3 b4. Gaps and reversed order are valid, overlaps are not.
+		{"shared address", "09 00 03 02 04 024206 0101"},
+		{"long data overlaps address", "13 01 0f 0700 0800 0800 0000 024208 024201 00aa"},
+		{"optional part overlaps data", "11 01 0f 04 06 08 08 024208 024207 0100"},
+		// Q.713 Tables 3-6. A present data TLV must contain data.
+		{"empty optional CR data", "01 010203 02 02 04 024206 0f00 00"},
+		{"empty optional CC data", "02 010203 040506 02 01 0f00 00"},
+		{"empty optional CREF data", "03 010203 0b 01 0f00 00"},
+		{"empty optional RLSD data", "04 010203 040506 03 01 0f00 00"},
+		{"CR indicator-only optional address", "01 010203 02 02 04 024206 040100 00"},
+		{"CC indicator-only optional address", "02 010203 040506 02 01 030100 00"},
 		{"mandatory pointer zero", "09 80 00 05 07 024206 024207 0101"},
 		{"pointer into the pointers", "09 80 01 05 07 024206 024207 0101"},
 		{"pointer past the end", "09 80 03 05 30 024206 024207 0101"},
@@ -581,6 +593,7 @@ func TestBoundaries(t *testing.T) {
 		// Single XUDT: Y = 254 with SSN-only addresses and no optional part.
 		{"XUDT 254 octets", xudt(ssn8, ssn7, 254, nil), 268, nil},
 		{"XUDT 255 octets", xudt(ssn8, ssn7, 255, nil), 269, sccp.ErrMessageTooLong},
+		{"XUDTS 255 octets", &sccp.XUDTS{HopCounter: 15, CalledPartyAddress: ssn8, CallingPartyAddress: ssn7, Data: payload(255)}, 269, sccp.ErrMessageTooLong},
 		{"XUDT 256 octets", xudt(ssn8, ssn7, 256, nil), 0, sccp.ErrInvalidMessage},
 		// Segmented XUDT: Y is at most 247 with the segmentation parameter.
 		// One octet more and the one-octet pointer to the optional part
@@ -603,6 +616,11 @@ func TestBoundaries(t *testing.T) {
 			}
 			if tt.wantErr == nil && len(b) != tt.size {
 				t.Fatalf("encoded %d octets, want %d", len(b), tt.size)
+			}
+			if errors.Is(tt.wantErr, sccp.ErrInvalidMessage) {
+				if _, err := (sccp.MarshalOptions{MaxMessageSize: sccp.MaxBroadbandMessageSize}).Marshal(tt.msg); !errors.Is(err, sccp.ErrInvalidMessage) {
+					t.Fatalf("broadband marshal: %v, want invalid message", err)
+				}
 			}
 			if !errors.Is(tt.wantErr, sccp.ErrMessageTooLong) {
 				return
@@ -736,3 +754,19 @@ var (
 	_ encoding.BinaryAppender = params.SequencingSegmenting{}
 	_ encoding.BinaryAppender = params.Segmentation{}
 )
+
+// Q.713 §3.12. All defined return causes fit in the fixed return cause
+// octet. Reserved national codes remain available to the low-level codec.
+func TestReturnCauses(t *testing.T) {
+	for cause := range uint8(15) {
+		m := &sccp.XUDTS{ReturnCause: params.ReturnCause(cause), HopCounter: 1, CalledPartyAddress: ssn8, CallingPartyAddress: ssn7, Data: payload(254)}
+		wire, err := m.MarshalBinary()
+		if err != nil || len(wire) != 268 || wire[1] != cause || wire[6] != 0 {
+			t.Fatalf("cause %d: %x, %v", cause, wire, err)
+		}
+		var got sccp.XUDTS
+		if err := got.UnmarshalBinary(wire); err != nil || got.ReturnCause != m.ReturnCause {
+			t.Fatalf("cause %d decoded as %v: %v", cause, got.ReturnCause, err)
+		}
+	}
+}

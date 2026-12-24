@@ -25,6 +25,15 @@ func BenchmarkPartyAddress(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	b.Run("MarshalBinary", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(wire)))
+		for b.Loop() {
+			if _, err := address.MarshalBinary(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 	b.Run("AppendBinary", func(b *testing.B) {
 		buf := make([]byte, 0, len(wire))
 		b.ReportAllocs()

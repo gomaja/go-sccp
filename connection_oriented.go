@@ -49,22 +49,22 @@ var crCodes = []params.ParameterNameCode{params.PCodeCredit, params.PCodeCalling
 
 func (m *CR) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeCR)
-	e.fixed("source local reference", m.SourceLocalReference)
+	e.fixed("source local reference", m.SourceLocalReference.AppendBinary)
 	e.connectionOrientedClass(m.ProtocolClass)
 	e.pointers(2, 1, true)
 	e.address(0, "called party address", m.CalledPartyAddress, false)
 	if m.Credit != nil {
-		e.optional(params.PCodeCredit, "credit", *m.Credit)
+		e.optional(params.PCodeCredit, "credit", m.Credit.AppendBinary)
 	}
 	if m.CallingPartyAddress != nil {
 		e.optionalAddress(params.PCodeCallingPartyAddress, "calling party address", *m.CallingPartyAddress)
 	}
 	e.optionalData("data", m.Data, maxConnectionData)
 	if m.HopCounter != nil {
-		e.optional(params.PCodeHopCounter, "hop counter", *m.HopCounter)
+		e.optional(params.PCodeHopCounter, "hop counter", m.HopCounter.AppendBinary)
 	}
 	if m.Importance != nil {
-		e.optional(params.PCodeImportance, "importance", *m.Importance)
+		e.optional(params.PCodeImportance, "importance", m.Importance.AppendBinary)
 	}
 	e.raws(m.Unrecognized, crCodes)
 	return e.finish()
@@ -77,10 +77,10 @@ func (m *CR) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v CR
-	if err := d.fixedParam("source local reference", 3, &v.SourceLocalReference); err != nil {
+	if err := d.fixedParam("source local reference", 3, v.SourceLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("protocol class", 1, &v.ProtocolClass); err != nil {
+	if err := d.fixedParam("protocol class", 1, v.ProtocolClass.UnmarshalBinary); err != nil {
 		return err
 	}
 	if err := d.pointers(2, 1); err != nil {
@@ -90,11 +90,11 @@ func (m *CR) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	v.Unrecognized, err = d.optional(1, []optSpec{
-		{params.PCodeCredit, "credit", optValue(&v.Credit)},
-		{params.PCodeCallingPartyAddress, "calling party address", optValue(&v.CallingPartyAddress)},
-		{params.PCodeData, "data", optBytes(&v.Data)},
-		{params.PCodeHopCounter, "hop counter", optValue(&v.HopCounter)},
-		{params.PCodeImportance, "importance", optValue(&v.Importance)},
+		{params.PCodeCredit, optValue(&v.Credit)},
+		{params.PCodeCallingPartyAddress, optAddress(&v.CallingPartyAddress)},
+		{params.PCodeData, optBytes(&v.Data)},
+		{params.PCodeHopCounter, optValue(&v.HopCounter)},
+		{params.PCodeImportance, optValue(&v.Importance)},
 	})
 	if err != nil {
 		return err
@@ -138,19 +138,19 @@ var ccCodes = []params.ParameterNameCode{params.PCodeCredit, params.PCodeCalledP
 
 func (m *CC) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeCC)
-	e.fixed("destination local reference", m.DestinationLocalReference)
-	e.fixed("source local reference", m.SourceLocalReference)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
+	e.fixed("source local reference", m.SourceLocalReference.AppendBinary)
 	e.connectionOrientedClass(m.ProtocolClass)
 	e.pointers(1, 1, true)
 	if m.Credit != nil {
-		e.optional(params.PCodeCredit, "credit", *m.Credit)
+		e.optional(params.PCodeCredit, "credit", m.Credit.AppendBinary)
 	}
 	if m.CalledPartyAddress != nil {
 		e.optionalAddress(params.PCodeCalledPartyAddress, "called party address", *m.CalledPartyAddress)
 	}
 	e.optionalData("data", m.Data, maxConnectionData)
 	if m.Importance != nil {
-		e.optional(params.PCodeImportance, "importance", *m.Importance)
+		e.optional(params.PCodeImportance, "importance", m.Importance.AppendBinary)
 	}
 	e.raws(m.Unrecognized, ccCodes)
 	return e.finish()
@@ -163,23 +163,23 @@ func (m *CC) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v CC
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("source local reference", 3, &v.SourceLocalReference); err != nil {
+	if err := d.fixedParam("source local reference", 3, v.SourceLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("protocol class", 1, &v.ProtocolClass); err != nil {
+	if err := d.fixedParam("protocol class", 1, v.ProtocolClass.UnmarshalBinary); err != nil {
 		return err
 	}
 	if err := d.pointers(1, 1); err != nil {
 		return err
 	}
 	v.Unrecognized, err = d.optional(0, []optSpec{
-		{params.PCodeCredit, "credit", optValue(&v.Credit)},
-		{params.PCodeCalledPartyAddress, "called party address", optValue(&v.CalledPartyAddress)},
-		{params.PCodeData, "data", optBytes(&v.Data)},
-		{params.PCodeImportance, "importance", optValue(&v.Importance)},
+		{params.PCodeCredit, optValue(&v.Credit)},
+		{params.PCodeCalledPartyAddress, optAddress(&v.CalledPartyAddress)},
+		{params.PCodeData, optBytes(&v.Data)},
+		{params.PCodeImportance, optValue(&v.Importance)},
 	})
 	if err != nil {
 		return err
@@ -220,7 +220,7 @@ var crefCodes = []params.ParameterNameCode{params.PCodeCalledPartyAddress, param
 
 func (m *CREF) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeCREF)
-	e.fixed("destination local reference", m.DestinationLocalReference)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
 	e.cause("refusal cause", byte(m.RefusalCause))
 	e.pointers(1, 1, true)
 	if m.CalledPartyAddress != nil {
@@ -228,7 +228,7 @@ func (m *CREF) appendMessage(b []byte) ([]byte, error) {
 	}
 	e.optionalData("data", m.Data, maxConnectionData)
 	if m.Importance != nil {
-		e.optional(params.PCodeImportance, "importance", *m.Importance)
+		e.optional(params.PCodeImportance, "importance", m.Importance.AppendBinary)
 	}
 	e.raws(m.Unrecognized, crefCodes)
 	return e.finish()
@@ -241,7 +241,7 @@ func (m *CREF) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v CREF
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
 	cause, err := d.fixed("refusal cause", 1)
@@ -253,9 +253,9 @@ func (m *CREF) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	v.Unrecognized, err = d.optional(0, []optSpec{
-		{params.PCodeCalledPartyAddress, "called party address", optValue(&v.CalledPartyAddress)},
-		{params.PCodeData, "data", optBytes(&v.Data)},
-		{params.PCodeImportance, "importance", optValue(&v.Importance)},
+		{params.PCodeCalledPartyAddress, optAddress(&v.CalledPartyAddress)},
+		{params.PCodeData, optBytes(&v.Data)},
+		{params.PCodeImportance, optValue(&v.Importance)},
 	})
 	if err != nil {
 		return err
@@ -296,13 +296,13 @@ var rlsdCodes = []params.ParameterNameCode{params.PCodeData, params.PCodeImporta
 
 func (m *RLSD) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeRLSD)
-	e.fixed("destination local reference", m.DestinationLocalReference)
-	e.fixed("source local reference", m.SourceLocalReference)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
+	e.fixed("source local reference", m.SourceLocalReference.AppendBinary)
 	e.cause("release cause", byte(m.ReleaseCause))
 	e.pointers(1, 1, true)
 	e.optionalData("data", m.Data, maxConnectionData)
 	if m.Importance != nil {
-		e.optional(params.PCodeImportance, "importance", *m.Importance)
+		e.optional(params.PCodeImportance, "importance", m.Importance.AppendBinary)
 	}
 	e.raws(m.Unrecognized, rlsdCodes)
 	return e.finish()
@@ -315,10 +315,10 @@ func (m *RLSD) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v RLSD
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("source local reference", 3, &v.SourceLocalReference); err != nil {
+	if err := d.fixedParam("source local reference", 3, v.SourceLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
 	cause, err := d.fixed("release cause", 1)
@@ -330,8 +330,8 @@ func (m *RLSD) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	v.Unrecognized, err = d.optional(0, []optSpec{
-		{params.PCodeData, "data", optBytes(&v.Data)},
-		{params.PCodeImportance, "importance", optValue(&v.Importance)},
+		{params.PCodeData, optBytes(&v.Data)},
+		{params.PCodeImportance, optValue(&v.Importance)},
 	})
 	if err != nil {
 		return err
@@ -364,8 +364,8 @@ func (m *RLC) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m
 
 func (m *RLC) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeRLC)
-	e.fixed("destination local reference", m.DestinationLocalReference)
-	e.fixed("source local reference", m.SourceLocalReference)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
+	e.fixed("source local reference", m.SourceLocalReference.AppendBinary)
 	return e.finish()
 }
 
@@ -376,10 +376,10 @@ func (m *RLC) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v RLC
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("source local reference", 3, &v.SourceLocalReference); err != nil {
+	if err := d.fixedParam("source local reference", 3, v.SourceLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
 	*m = v
@@ -412,7 +412,7 @@ func (m *DT1) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m
 
 func (m *DT1) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeDT1)
-	e.fixed("destination local reference", m.DestinationLocalReference)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
 	e.octet(moreDataOctet(m.MoreData))
 	e.pointers(1, 1, false)
 	e.data(0, "data", m.Data, maxData)
@@ -427,7 +427,7 @@ func (m *DT1) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v DT1
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
 	sr, err := d.fixed("segmenting/reassembling", 1)
@@ -470,8 +470,8 @@ func (m *DT2) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m
 
 func (m *DT2) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeDT2)
-	e.fixed("destination local reference", m.DestinationLocalReference)
-	e.fixed("sequencing/segmenting", m.SequencingSegmenting)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
+	e.fixed("sequencing/segmenting", m.SequencingSegmenting.AppendBinary)
 	e.pointers(1, 1, false)
 	e.data(0, "data", m.Data, maxData)
 	return e.finish()
@@ -484,10 +484,10 @@ func (m *DT2) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v DT2
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("sequencing/segmenting", 2, &v.SequencingSegmenting); err != nil {
+	if err := d.fixedParam("sequencing/segmenting", 2, v.SequencingSegmenting.UnmarshalBinary); err != nil {
 		return err
 	}
 	if err := d.pointers(1, 1); err != nil {
@@ -526,12 +526,12 @@ func (m *AK) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m)
 
 func (m *AK) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeAK)
-	e.fixed("destination local reference", m.DestinationLocalReference)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
 	if m.ReceiveSequenceNumber > params.MaxSequenceNumber {
 		e.invalid("receive sequence number %d exceeds %d", m.ReceiveSequenceNumber, params.MaxSequenceNumber)
 	}
 	e.octet(m.ReceiveSequenceNumber << 1)
-	e.fixed("credit", m.Credit)
+	e.fixed("credit", m.Credit.AppendBinary)
 	return e.finish()
 }
 
@@ -543,7 +543,7 @@ func (m *AK) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v AK
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
 	pr, err := d.fixed("receive sequence number", 1)
@@ -551,7 +551,7 @@ func (m *AK) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	v.ReceiveSequenceNumber = pr[0] >> 1
-	if err := d.fixedParam("credit", 1, &v.Credit); err != nil {
+	if err := d.fixedParam("credit", 1, v.Credit.UnmarshalBinary); err != nil {
 		return err
 	}
 	*m = v
@@ -582,7 +582,7 @@ func (m *ED) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m)
 
 func (m *ED) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeED)
-	e.fixed("destination local reference", m.DestinationLocalReference)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
 	e.pointers(1, 1, false)
 	e.data(0, "data", m.Data, maxExpeditedData)
 	return e.finish()
@@ -595,7 +595,7 @@ func (m *ED) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v ED
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
 	if err := d.pointers(1, 1); err != nil {
@@ -630,7 +630,7 @@ func (m *EA) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m)
 
 func (m *EA) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeEA)
-	e.fixed("destination local reference", m.DestinationLocalReference)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
 	return e.finish()
 }
 
@@ -641,7 +641,7 @@ func (m *EA) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v EA
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
 	*m = v
@@ -674,8 +674,8 @@ func (m *RSR) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m
 
 func (m *RSR) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeRSR)
-	e.fixed("destination local reference", m.DestinationLocalReference)
-	e.fixed("source local reference", m.SourceLocalReference)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
+	e.fixed("source local reference", m.SourceLocalReference.AppendBinary)
 	e.cause("reset cause", byte(m.ResetCause))
 	e.pointers(1, 1, true)
 	e.raws(m.Unrecognized, nil)
@@ -689,10 +689,10 @@ func (m *RSR) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v RSR
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("source local reference", 3, &v.SourceLocalReference); err != nil {
+	if err := d.fixedParam("source local reference", 3, v.SourceLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
 	cause, err := d.fixed("reset cause", 1)
@@ -734,8 +734,8 @@ func (m *RSC) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m
 
 func (m *RSC) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeRSC)
-	e.fixed("destination local reference", m.DestinationLocalReference)
-	e.fixed("source local reference", m.SourceLocalReference)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
+	e.fixed("source local reference", m.SourceLocalReference.AppendBinary)
 	return e.finish()
 }
 
@@ -746,10 +746,10 @@ func (m *RSC) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v RSC
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("source local reference", 3, &v.SourceLocalReference); err != nil {
+	if err := d.fixedParam("source local reference", 3, v.SourceLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
 	*m = v
@@ -782,7 +782,7 @@ func (m *ERR) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m
 
 func (m *ERR) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeERR)
-	e.fixed("destination local reference", m.DestinationLocalReference)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
 	e.cause("error cause", byte(m.ErrorCause))
 	e.pointers(1, 1, true)
 	e.raws(m.Unrecognized, nil)
@@ -796,7 +796,7 @@ func (m *ERR) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v ERR
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
 	cause, err := d.fixed("error cause", 1)
@@ -844,11 +844,11 @@ func (m *IT) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m)
 
 func (m *IT) appendMessage(b []byte) ([]byte, error) {
 	e := newEncoder(b, MsgTypeIT)
-	e.fixed("destination local reference", m.DestinationLocalReference)
-	e.fixed("source local reference", m.SourceLocalReference)
+	e.fixed("destination local reference", m.DestinationLocalReference.AppendBinary)
+	e.fixed("source local reference", m.SourceLocalReference.AppendBinary)
 	e.connectionOrientedClass(m.ProtocolClass)
-	e.fixed("sequencing/segmenting", m.SequencingSegmenting)
-	e.fixed("credit", m.Credit)
+	e.fixed("sequencing/segmenting", m.SequencingSegmenting.AppendBinary)
+	e.fixed("credit", m.Credit.AppendBinary)
 	return e.finish()
 }
 
@@ -859,19 +859,19 @@ func (m *IT) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v IT
-	if err := d.fixedParam("destination local reference", 3, &v.DestinationLocalReference); err != nil {
+	if err := d.fixedParam("destination local reference", 3, v.DestinationLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("source local reference", 3, &v.SourceLocalReference); err != nil {
+	if err := d.fixedParam("source local reference", 3, v.SourceLocalReference.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("protocol class", 1, &v.ProtocolClass); err != nil {
+	if err := d.fixedParam("protocol class", 1, v.ProtocolClass.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("sequencing/segmenting", 2, &v.SequencingSegmenting); err != nil {
+	if err := d.fixedParam("sequencing/segmenting", 2, v.SequencingSegmenting.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("credit", 1, &v.Credit); err != nil {
+	if err := d.fixedParam("credit", 1, v.Credit.UnmarshalBinary); err != nil {
 		return err
 	}
 	*m = v
@@ -892,7 +892,7 @@ func (e *encoder) connectionOrientedClass(p params.ProtocolClass) {
 		e.invalid("protocol class %d is not a connection-oriented class", p.Class)
 		return
 	}
-	e.fixed("protocol class", p)
+	e.fixed("protocol class", p.AppendBinary)
 }
 
 func moreDataOctet(more bool) byte {

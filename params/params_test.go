@@ -480,3 +480,110 @@ func FuzzBCD(f *testing.F) {
 		}
 	})
 }
+
+// Q.714 §3.8.3.3 item 1 a): non-zero odd BCD fillers and empty address
+// information are preserved unchanged across decode and re-encode.
+func TestGlobalTitleBCDFiller(t *testing.T) {
+	for _, header := range [][]byte{{0x04, 0x84}, {0x0c, 0, 0x11}, {0x10, 0, 0x11, 4}} {
+		for _, wire := range [][]byte{header, append(append([]byte(nil), header...), 0xf1)} {
+			var a params.PartyAddress
+			if err := a.UnmarshalBinary(wire); err != nil {
+				t.Fatalf("decoded %x: %v", wire, err)
+			}
+			got, err := a.MarshalBinary()
+			if err != nil || !bytes.Equal(got, wire) {
+				t.Fatalf("round trip %x: %x, %v", wire, got, err)
+			}
+		}
+	}
+	for _, wire := range [][]byte{{0x08, 0, 0xf1}, {0x0c, 0, 0x13, 0xf1}, {0x10, 0, 0x12, 4, 0xf1}} {
+		var a params.PartyAddress
+		if err := a.UnmarshalBinary(wire); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := a.MarshalBinary(); err != nil || !bytes.Equal(got, wire) {
+			t.Fatalf("round trip %x: %x, %v", wire, got, err)
+		}
+	}
+}
+
+func TestTitleDigitCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		max   int
+		title func(string) (*params.GlobalTitle, error)
+	}{
+		{506, func(d string) (*params.GlobalTitle, error) { return params.NewGlobalTitle1(0, d) }},
+		{504, func(d string) (*params.GlobalTitle, error) { return params.NewGlobalTitle3(0, params.NPPrivate, d) }},
+		{502, func(d string) (*params.GlobalTitle, error) { return params.NewGlobalTitle4(0, params.NPPrivate, 0, d) }},
+	} {
+		for _, n := range []int{0, 1, tc.max - 1, tc.max, tc.max + 1} {
+			gt, err := tc.title(string(bytes.Repeat([]byte("1"), n)))
+			if n > tc.max {
+				if !errors.Is(err, params.ErrInvalidValue) {
+					t.Errorf("max %d, %d digits: %v", tc.max, n, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := params.PartyAddress{GlobalTitle: gt}
+			wire, err := a.MarshalBinary()
+			if err != nil || len(wire) > params.MaxVariableLength || len(wire) != a.MarshalLen() {
+				t.Fatalf("%d digits: got %d octets: %v", n, len(wire), err)
+			}
+		}
+	}
+}
+
+// FuzzTitleAddress checks the address length independently of the GT header
+// implementation for all five standard indicators in Q.713 §3.4.1.
+func FuzzTitleAddress(f *testing.F) {
+	for i := range uint8(5) {
+		f.Add(i, uint16(0x3fff), uint8(12))
+	}
+	f.Fuzz(func(t *testing.T, format uint8, pc uint16, count uint8) {
+		digits := make([]byte, 1+int(count%15))
+		for i := range digits {
+			digits[i] = '0' + byte((int(pc)+i)%10)
+		}
+		a := params.NewPointCodeAddress(pc&params.MaxPointCode, 6)
+		a.NationalUse = true
+		n := 4
+		var err error
+		switch format % 5 {
+		case 1:
+			a.GlobalTitle, err = params.NewGlobalTitle1(3, string(digits))
+			n += 1 + (len(digits)+1)/2
+		case 2:
+			a.GlobalTitle = &params.GlobalTitle{Indicator: params.GTITTOnly, TranslationType: 10, AddressInformation: digits}
+			n += 1 + len(digits)
+		case 3:
+			a.GlobalTitle, err = params.NewGlobalTitle3(0, params.NPPrivate, string(digits))
+			n += 2 + (len(digits)+1)/2
+		case 4:
+			a.GlobalTitle, err = params.NewGlobalTitle4(0, params.NPISDNTelephony, 4, string(digits))
+			n += 3 + (len(digits)+1)/2
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := a.MarshalBinary()
+		if err != nil || len(wire) != n || a.MarshalLen() != n {
+			t.Fatalf("encoded %d, MarshalLen %d, want %d: %v", len(wire), a.MarshalLen(), n, err)
+		}
+		var got params.PartyAddress
+		if err := got.UnmarshalBinary(wire); err != nil {
+			t.Fatal(err)
+		}
+		clear(wire)
+		if diff := cmp.Diff(a, got); diff != "" {
+			t.Fatal(diff)
+		}
+		if format%5 != 0 && format%5 != 2 {
+			if d, err := got.GlobalTitle.Digits(); err != nil || d != string(digits) {
+				t.Fatalf("decoded digits %q, want %q: %v", d, digits, err)
+			}
+		}
+	})
+}

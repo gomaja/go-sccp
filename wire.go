@@ -44,13 +44,17 @@ func (e *encoder) paramError(name string, err error) {
 	}
 }
 
+// Pass bound methods so that small value parameters need no heap-allocated
+// interface box and decoder temporaries stay local to UnmarshalBinary.
+type appendParameter func([]byte) ([]byte, error)
+
 // fixed appends a mandatory fixed parameter (§1.3).
-func (e *encoder) fixed(name string, p encoding.BinaryAppender) {
+func (e *encoder) fixed(name string, appendTo appendParameter) {
 	if e.err != nil {
 		return
 	}
 	var err error
-	if e.b, err = p.AppendBinary(e.b); err != nil {
+	if e.b, err = appendTo(e.b); err != nil {
 		e.paramError(name, err)
 	}
 }
@@ -97,14 +101,14 @@ func (e *encoder) point(i int, name string) {
 }
 
 // lengthOf appends contents behind a one-octet length indicator (§2.2).
-func (e *encoder) lengthOf(name string, p encoding.BinaryAppender) {
+func (e *encoder) lengthOf(name string, appendTo appendParameter) {
 	if e.err != nil {
 		return
 	}
 	lenAt := len(e.b)
 	e.b = append(e.b, 0)
 	var err error
-	if e.b, err = p.AppendBinary(e.b); err != nil {
+	if e.b, err = appendTo(e.b); err != nil {
 		e.paramError(name, err)
 		return
 	}
@@ -117,9 +121,9 @@ func (e *encoder) lengthOf(name string, p encoding.BinaryAppender) {
 }
 
 // variable appends mandatory variable parameter i (§1.4).
-func (e *encoder) variable(i int, name string, p encoding.BinaryAppender) {
+func (e *encoder) variable(i int, name string, appendTo appendParameter) {
 	e.point(i, name)
-	e.lengthOf(name, p)
+	e.lengthOf(name, appendTo)
 }
 
 // address appends a mandatory party address. ITU-T Q.713 (03/01) Tables 3,
@@ -132,7 +136,7 @@ func (e *encoder) address(i int, name string, a params.PartyAddress, indicatorOn
 		e.invalid("%s has no address element (%s)", name, a)
 		return
 	}
-	e.variable(i, name, a)
+	e.variable(i, name, a.AppendBinary)
 }
 
 // optionalAddress appends an optional party address, which has "4 minimum"
@@ -142,7 +146,7 @@ func (e *encoder) optionalAddress(code params.ParameterNameCode, name string, a 
 		e.invalid("%s has no address element (%s)", name, a)
 		return
 	}
-	e.optional(code, name, a)
+	e.optional(code, name, a.AppendBinary)
 }
 
 func hasAddressElement(a params.PartyAddress) bool {
@@ -159,12 +163,16 @@ func (e *encoder) cause(name string, v uint8) {
 	e.octet(v)
 }
 
+func segmented(seg *params.Segmentation) bool {
+	return seg != nil && (!seg.FirstSegment || seg.RemainingSegments > 0)
+}
+
 // segmentClass checks ITU-T Q.714 (05/01) §4.1.1.1.2: "The protocol class for
 // each segmented XUDT message shall be set to 1", which §4.1.1.2.2 extends to
 // LUDT segments. A message whose segmentation parameter marks it complete
 // (first segment, none remaining) is not a segment.
 func (e *encoder) segmentClass(class params.ProtocolClass, seg *params.Segmentation) {
-	if e.err == nil && seg != nil && (!seg.FirstSegment || seg.RemainingSegments > 0) && class.Class != 1 {
+	if e.err == nil && segmented(seg) && class.Class != 1 {
 		e.invalid("segment with protocol class %d, want 1", class.Class)
 	}
 }
@@ -178,7 +186,7 @@ func (e *encoder) data(i int, name string, data []byte, maxLen int) {
 		e.invalid("%s is %d octets, want 1 to %d", name, len(data), maxLen)
 		return
 	}
-	e.variable(i, name, rawBytes(data))
+	e.variable(i, name, rawBytes(data).AppendBinary)
 }
 
 // longData appends the long data parameter, whose length indicator is two
@@ -201,7 +209,7 @@ func (e *encoder) longData(i int, name string, data []byte, maxLen int) {
 
 // optional appends an optional parameter: name, length indicator and contents
 // (§1.5). The first one sets the pointer to the optional part.
-func (e *encoder) optional(code params.ParameterNameCode, name string, p encoding.BinaryAppender) {
+func (e *encoder) optional(code params.ParameterNameCode, name string, appendTo appendParameter) {
 	if e.err != nil {
 		return
 	}
@@ -214,7 +222,7 @@ func (e *encoder) optional(code params.ParameterNameCode, name string, p encodin
 		e.optAt = len(e.b)
 	}
 	e.octet(byte(code))
-	e.lengthOf(name, p)
+	e.lengthOf(name, appendTo)
 }
 
 // optionalData appends an optional data parameter of 1 to maxLen octets when
@@ -227,7 +235,7 @@ func (e *encoder) optionalData(name string, data []byte, maxLen int) {
 		e.invalid("%s is %d octets, want 1 to %d", name, len(data), maxLen)
 		return
 	}
-	e.optional(params.PCodeData, name, rawBytes(data))
+	e.optional(params.PCodeData, name, rawBytes(data).AppendBinary)
 }
 
 // raws appends the unrecognised optional parameters after the recognised ones.
@@ -248,7 +256,7 @@ func (e *encoder) raws(raw []params.RawParameter, recognized []params.ParameterN
 				return
 			}
 		}
-		e.optional(r.Code, r.Code.String(), rawBytes(r.Value))
+		e.optional(r.Code, r.Code.String(), rawBytes(r.Value).AppendBinary)
 	}
 }
 
@@ -270,17 +278,31 @@ func (r rawBytes) AppendBinary(b []byte) ([]byte, error) { return append(b, r...
 
 // decoder reads one message. It accepts what ITU-T Q.713 (03/01) §1.4 and
 // Q.714 (05/01) §1.1.4.5 require a receiver to accept: gaps, parameters in an
-// order different from their pointers, overlapping parameters and octets
-// after the last parameter. It rejects a mandatory pointer that is zero or
-// points into the fixed part or the pointer area, and any parameter that runs
-// past the end of the message.
+// order different from their pointers and octets after the last parameter.
+// It rejects a zero mandatory pointer, a pointer into the pointer area
+// and parameters that overlap or extend past the end of the message.
 type decoder struct {
 	msg     MsgType
 	b       []byte
 	off     int // next octet of the mandatory fixed part
 	ptrAt   int
 	ptrSize int
-	ptrEnd  int // first octet after the pointers
+	ptrEnd  int              // first octet after the pointers
+	parts   [3]parameterSpan // at most three mandatory variable parameters
+}
+
+type parameterSpan struct{ start, end int }
+
+// Q.714 §3.8.3.3 b4 distinguishes overlaps from gaps (§1.1.4.5).
+// Check actual spans, including the length octets, in pointer order even
+// when the parameters appear in a different order on the wire (Q.713 §1.4).
+func (d *decoder) checkSpan(i, start, end int) error {
+	for _, part := range d.parts[:i] {
+		if start < part.end && part.start < end {
+			return d.malformed("overlapping parameters at octets %d and %d", part.start, start)
+		}
+	}
+	return nil
 }
 
 func newDecoder(b []byte, t MsgType) (decoder, error) {
@@ -316,13 +338,13 @@ func (d *decoder) fixed(name string, n int) ([]byte, error) {
 	return v, nil
 }
 
-// fixedParam decodes the next n octets of the fixed part into p.
-func (d *decoder) fixedParam(name string, n int, p encoding.BinaryUnmarshaler) error {
+// fixedParam decodes the next n octets of the fixed part.
+func (d *decoder) fixedParam(name string, n int, decode func([]byte) error) error {
 	v, err := d.fixed(name, n)
 	if err != nil {
 		return err
 	}
-	if err := p.UnmarshalBinary(v); err != nil {
+	if err := decode(v); err != nil {
 		return d.paramError(name, err)
 	}
 	return nil
@@ -384,14 +406,23 @@ func (d *decoder) variable(i int, name string) ([]byte, error) {
 		return nil, err
 	}
 	n := int(d.b[t])
-	if t+1+n > len(d.b) {
+	return d.contents(i, t, 1, n, name)
+}
+
+func (d *decoder) contents(i, t, width, n int, name string) ([]byte, error) {
+	if n > len(d.b)-t-width {
 		return nil, d.truncated(name)
 	}
-	return d.b[t+1 : t+1+n], nil
+	end := t + width + n
+	if err := d.checkSpan(i, t, end); err != nil {
+		return nil, err
+	}
+	d.parts[i] = parameterSpan{t, end}
+	return d.b[t+width : end], nil
 }
 
 // variableParam decodes mandatory variable parameter i into p.
-func (d *decoder) variableParam(i int, name string, p encoding.BinaryUnmarshaler) error {
+func (d *decoder) variableParam(i int, name string, p *params.PartyAddress) error {
 	v, err := d.variable(i, name)
 	if err != nil {
 		return err
@@ -420,16 +451,13 @@ func (d *decoder) longData(i int, name string) ([]byte, error) {
 		return nil, d.truncated(name)
 	}
 	n := int(d.b[t]) | int(d.b[t+1])<<8
-	if t+2+n > len(d.b) {
-		return nil, d.truncated(name)
-	}
-	return clone(d.b[t+2 : t+2+n]), nil
+	v, err := d.contents(i, t, 2, n, name)
+	return clone(v), err
 }
 
 // optSpec describes an optional parameter a message type recognises.
 type optSpec struct {
 	code params.ParameterNameCode
-	name string
 	set  func(v []byte) error
 }
 
@@ -445,11 +473,13 @@ func (d *decoder) optional(i int, specs []optSpec) ([]params.RawParameter, error
 	if err != nil || !ok {
 		return nil, err
 	}
+	start := t
 	var seen [256]bool
 	var raw []params.RawParameter
 	for t < len(d.b) {
 		code := params.ParameterNameCode(d.b[t])
 		if code == params.PCodeEndOfOptionalParameters {
+			t++
 			break
 		}
 		if t+2 > len(d.b) {
@@ -468,12 +498,15 @@ func (d *decoder) optional(i int, specs []optSpec) ([]params.RawParameter, error
 			continue
 		}
 		if seen[code] {
-			return nil, d.malformed("%s appears twice", spec.name)
+			return nil, d.malformed("%s appears twice", code.String())
 		}
 		seen[code] = true
 		if err := spec.set(v); err != nil {
-			return nil, d.paramError(spec.name, err)
+			return nil, d.paramError(code.String(), err)
 		}
+	}
+	if err := d.checkSpan(i, start, t); err != nil {
+		return nil, err
 	}
 	return raw, nil
 }
@@ -503,9 +536,29 @@ func optValue[T any, P interface {
 	}
 }
 
+// Only UDT and XUDT allow an indicator-only calling address. Optional
+// addresses in CR, CC and CREF need an address element (Q.713 Tables 3-5).
+func optAddress(dst **params.PartyAddress) func([]byte) error {
+	return func(v []byte) error {
+		var a params.PartyAddress
+		if err := a.UnmarshalBinary(v); err != nil {
+			return err
+		}
+		if !hasAddressElement(a) {
+			return fmt.Errorf("%w: no address element", params.ErrMalformed)
+		}
+		*dst = &a
+		return nil
+	}
+}
+
 // optBytes stores a copy of an optional data parameter in *dst.
 func optBytes(dst *[]byte) func([]byte) error {
 	return func(v []byte) error {
+		// Q.713 Tables 3-6 require at least one data octet when present.
+		if len(v) == 0 {
+			return fmt.Errorf("%w: empty optional data", params.ErrMalformed)
+		}
 		*dst = clone(v)
 		return nil
 	}

@@ -14,8 +14,9 @@ const (
 	// maxData is the largest data parameter: ITU-T Q.713 (03/01) §3.16.
 	maxData = 255
 
-	// ITU-T Q.713 (03/01) Table 19 Note 1 limits Y even on broadband links.
-	maxXUDTData = 254
+	// ITU-T Q.713 (03/01) Tables 19 (Note 1) and 20 limit Y even on broadband links.
+	maxXUDTData    = 254
+	maxSegmentData = 247
 
 	// MaxLongData is the largest long data parameter, and the largest user
 	// data the connectionless service carries: ITU-T Q.713 (03/01) §3.20 and
@@ -43,7 +44,7 @@ func (m *UDT) MarshalBinary() ([]byte, error) { return marshalDefault(m) }
 func (m *UDT) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m) }
 
 func (m *UDT) appendMessage(b []byte) ([]byte, error) {
-	e := newEncoder(b, MsgTypeUDT)
+	e := newUnitdataEncoder(b, MsgTypeUDT, m.CalledPartyAddress, m.CallingPartyAddress, len(m.Data), 0)
 	e.connectionlessClass(m.ProtocolClass)
 	e.pointers(3, 1, false)
 	e.address(0, "called party address", m.CalledPartyAddress, false)
@@ -59,7 +60,7 @@ func (m *UDT) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v UDT
-	if err := d.fixedParam("protocol class", 1, &v.ProtocolClass); err != nil {
+	if err := d.fixedParam("protocol class", 1, v.ProtocolClass.UnmarshalBinary); err != nil {
 		return err
 	}
 	if err := d.pointers(3, 1); err != nil {
@@ -103,7 +104,7 @@ func (m *UDTS) MarshalBinary() ([]byte, error) { return marshalDefault(m) }
 func (m *UDTS) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m) }
 
 func (m *UDTS) appendMessage(b []byte) ([]byte, error) {
-	e := newEncoder(b, MsgTypeUDTS)
+	e := newUnitdataEncoder(b, MsgTypeUDTS, m.CalledPartyAddress, m.CallingPartyAddress, len(m.Data), 0)
 	e.cause("return cause", byte(m.ReturnCause))
 	e.pointers(3, 1, false)
 	e.address(0, "called party address", m.CalledPartyAddress, false)
@@ -175,10 +176,10 @@ func (m *XUDT) MarshalBinary() ([]byte, error) { return marshalDefault(m) }
 func (m *XUDT) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m) }
 
 func (m *XUDT) appendMessage(b []byte) ([]byte, error) {
-	e := newEncoder(b, MsgTypeXUDT)
+	e := newUnitdataEncoder(b, MsgTypeXUDT, m.CalledPartyAddress, m.CallingPartyAddress, len(m.Data), optionalLen(m.Segmentation != nil, m.Importance != nil, m.Unrecognized))
 	e.connectionlessClass(m.ProtocolClass)
 	e.segmentClass(m.ProtocolClass, m.Segmentation)
-	e.fixed("hop counter", m.HopCounter)
+	e.fixed("hop counter", m.HopCounter.AppendBinary)
 	e.pointers(4, 1, true)
 	e.address(0, "called party address", m.CalledPartyAddress, false)
 	e.address(1, "calling party address", m.CallingPartyAddress, true)
@@ -194,10 +195,10 @@ func (m *XUDT) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v XUDT
-	if err := d.fixedParam("protocol class", 1, &v.ProtocolClass); err != nil {
+	if err := d.fixedParam("protocol class", 1, v.ProtocolClass.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("hop counter", 1, &v.HopCounter); err != nil {
+	if err := d.fixedParam("hop counter", 1, v.HopCounter.UnmarshalBinary); err != nil {
 		return err
 	}
 	if err := d.pointers(4, 1); err != nil {
@@ -212,7 +213,7 @@ func (m *XUDT) UnmarshalBinary(b []byte) error {
 	if v.Data, err = d.variableData(2, "data"); err != nil {
 		return err
 	}
-	if v.Unrecognized, err = d.optional(3, segmentationImportanceSpecs(&v.Segmentation, &v.Importance)); err != nil {
+	if v.Unrecognized, err = d.segmentationImportance(&v.Segmentation, &v.Importance); err != nil {
 		return err
 	}
 	*m = v
@@ -251,9 +252,9 @@ func (m *XUDTS) MarshalBinary() ([]byte, error) { return marshalDefault(m) }
 func (m *XUDTS) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m) }
 
 func (m *XUDTS) appendMessage(b []byte) ([]byte, error) {
-	e := newEncoder(b, MsgTypeXUDTS)
+	e := newUnitdataEncoder(b, MsgTypeXUDTS, m.CalledPartyAddress, m.CallingPartyAddress, len(m.Data), optionalLen(m.Segmentation != nil, m.Importance != nil, m.Unrecognized))
 	e.cause("return cause", byte(m.ReturnCause))
-	e.fixed("hop counter", m.HopCounter)
+	e.fixed("hop counter", m.HopCounter.AppendBinary)
 	e.pointers(4, 1, true)
 	e.address(0, "called party address", m.CalledPartyAddress, false)
 	e.address(1, "calling party address", m.CallingPartyAddress, false)
@@ -274,7 +275,7 @@ func (m *XUDTS) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	v.ReturnCause = params.ReturnCause(cause[0])
-	if err := d.fixedParam("hop counter", 1, &v.HopCounter); err != nil {
+	if err := d.fixedParam("hop counter", 1, v.HopCounter.UnmarshalBinary); err != nil {
 		return err
 	}
 	if err := d.pointers(4, 1); err != nil {
@@ -289,7 +290,7 @@ func (m *XUDTS) UnmarshalBinary(b []byte) error {
 	if v.Data, err = d.variableData(2, "data"); err != nil {
 		return err
 	}
-	if v.Unrecognized, err = d.optional(3, segmentationImportanceSpecs(&v.Segmentation, &v.Importance)); err != nil {
+	if v.Unrecognized, err = d.segmentationImportance(&v.Segmentation, &v.Importance); err != nil {
 		return err
 	}
 	*m = v
@@ -331,10 +332,10 @@ func (m *LUDT) MarshalBinary() ([]byte, error) { return marshalDefault(m) }
 func (m *LUDT) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m) }
 
 func (m *LUDT) appendMessage(b []byte) ([]byte, error) {
-	e := newEncoder(b, MsgTypeLUDT)
+	e := newUnitdataEncoder(b, MsgTypeLUDT, m.CalledPartyAddress, m.CallingPartyAddress, len(m.Data), optionalLen(m.Segmentation != nil, m.Importance != nil, m.Unrecognized))
 	e.connectionlessClass(m.ProtocolClass)
 	e.segmentClass(m.ProtocolClass, m.Segmentation)
-	e.fixed("hop counter", m.HopCounter)
+	e.fixed("hop counter", m.HopCounter.AppendBinary)
 	e.pointers(4, 2, true)
 	e.address(0, "called party address", m.CalledPartyAddress, false)
 	e.address(1, "calling party address", m.CallingPartyAddress, false)
@@ -350,10 +351,10 @@ func (m *LUDT) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	var v LUDT
-	if err := d.fixedParam("protocol class", 1, &v.ProtocolClass); err != nil {
+	if err := d.fixedParam("protocol class", 1, v.ProtocolClass.UnmarshalBinary); err != nil {
 		return err
 	}
-	if err := d.fixedParam("hop counter", 1, &v.HopCounter); err != nil {
+	if err := d.fixedParam("hop counter", 1, v.HopCounter.UnmarshalBinary); err != nil {
 		return err
 	}
 	if err := d.pointers(4, 2); err != nil {
@@ -368,7 +369,7 @@ func (m *LUDT) UnmarshalBinary(b []byte) error {
 	if v.Data, err = d.longData(2, "long data"); err != nil {
 		return err
 	}
-	if v.Unrecognized, err = d.optional(3, segmentationImportanceSpecs(&v.Segmentation, &v.Importance)); err != nil {
+	if v.Unrecognized, err = d.segmentationImportance(&v.Segmentation, &v.Importance); err != nil {
 		return err
 	}
 	*m = v
@@ -407,9 +408,9 @@ func (m *LUDTS) MarshalBinary() ([]byte, error) { return marshalDefault(m) }
 func (m *LUDTS) AppendBinary(b []byte) ([]byte, error) { return appendDefault(b, m) }
 
 func (m *LUDTS) appendMessage(b []byte) ([]byte, error) {
-	e := newEncoder(b, MsgTypeLUDTS)
+	e := newUnitdataEncoder(b, MsgTypeLUDTS, m.CalledPartyAddress, m.CallingPartyAddress, len(m.Data), optionalLen(m.Segmentation != nil, m.Importance != nil, m.Unrecognized))
 	e.cause("return cause", byte(m.ReturnCause))
-	e.fixed("hop counter", m.HopCounter)
+	e.fixed("hop counter", m.HopCounter.AppendBinary)
 	e.pointers(4, 2, true)
 	e.address(0, "called party address", m.CalledPartyAddress, false)
 	e.address(1, "calling party address", m.CallingPartyAddress, false)
@@ -430,7 +431,7 @@ func (m *LUDTS) UnmarshalBinary(b []byte) error {
 		return err
 	}
 	v.ReturnCause = params.ReturnCause(cause[0])
-	if err := d.fixedParam("hop counter", 1, &v.HopCounter); err != nil {
+	if err := d.fixedParam("hop counter", 1, v.HopCounter.UnmarshalBinary); err != nil {
 		return err
 	}
 	if err := d.pointers(4, 2); err != nil {
@@ -445,7 +446,7 @@ func (m *LUDTS) UnmarshalBinary(b []byte) error {
 	if v.Data, err = d.longData(2, "long data"); err != nil {
 		return err
 	}
-	if v.Unrecognized, err = d.optional(3, segmentationImportanceSpecs(&v.Segmentation, &v.Importance)); err != nil {
+	if v.Unrecognized, err = d.segmentationImportance(&v.Segmentation, &v.Importance); err != nil {
 		return err
 	}
 	*m = v
@@ -459,6 +460,52 @@ func (m *LUDTS) String() string {
 		optionalString(m.Segmentation, m.Importance, m.Unrecognized))
 }
 
+// Q.713 Tables 11-12 and 19-22. Count fixed fields, pointers and length
+// indicators separately from address contents, user data and optional TLVs.
+func unitdataLen(t MsgType, addresses, data, optional int) int {
+	n := addresses + data + optional
+	switch t {
+	case MsgTypeUDT, MsgTypeUDTS:
+		return n + 2 + 3 + 3
+	case MsgTypeXUDT, MsgTypeXUDTS:
+		return n + 3 + 4 + 3
+	default: // LUDT, LUDTS
+		return n + 3 + 8 + 4
+	}
+}
+
+func optionalLen(seg, imp bool, raw []params.RawParameter) int {
+	n := 0
+	if seg {
+		n += 6
+	}
+	if imp {
+		n += 3
+	}
+	for _, r := range raw {
+		n += 2 + len(r.Value)
+	}
+	if n != 0 {
+		n++ // End of optional parameters, Q.713 §1.6.
+	}
+	return n
+}
+
+func newUnitdataEncoder(b []byte, t MsgType, called, calling params.PartyAddress, data, optional int) encoder {
+	if b != nil {
+		return newEncoder(b, t)
+	}
+	n := unitdataLen(t, called.MarshalLen()+calling.MarshalLen(), data, optional)
+	// Sizing is a hint. Preserve field validation and the original nil
+	// buffer on failure, even for messages larger than a broadband MTP-SAP.
+	if n < 1 || n > MaxBroadbandMessageSize {
+		return newEncoder(nil, t)
+	}
+	e := newEncoder(make([]byte, 0, n), t)
+	e.orig = nil
+	return e
+}
+
 // connectionlessClass appends a protocol class that must be connectionless:
 // UDT, XUDT and LUDT exist for classes 0 and 1 only (ITU-T Q.713 (03/01)
 // Table 1).
@@ -467,7 +514,7 @@ func (e *encoder) connectionlessClass(p params.ProtocolClass) {
 		e.invalid("protocol class %d is not a connectionless class", p.Class)
 		return
 	}
-	e.fixed("protocol class", p)
+	e.fixed("protocol class", p.AppendBinary)
 }
 
 var segmentationImportanceCodes = []params.ParameterNameCode{params.PCodeSegmentation, params.PCodeImportance}
@@ -476,19 +523,19 @@ var segmentationImportanceCodes = []params.ParameterNameCode{params.PCodeSegment
 // LUDTS in the order of Tables 19 to 22.
 func (e *encoder) segmentationImportance(seg *params.Segmentation, imp *params.Importance, raw []params.RawParameter) {
 	if seg != nil {
-		e.optional(params.PCodeSegmentation, "segmentation", *seg)
+		e.optional(params.PCodeSegmentation, "segmentation", seg.AppendBinary)
 	}
 	if imp != nil {
-		e.optional(params.PCodeImportance, "importance", *imp)
+		e.optional(params.PCodeImportance, "importance", imp.AppendBinary)
 	}
 	e.raws(raw, segmentationImportanceCodes)
 }
 
-func segmentationImportanceSpecs(seg **params.Segmentation, imp **params.Importance) []optSpec {
-	return []optSpec{
-		{params.PCodeSegmentation, "segmentation", optValue(seg)},
-		{params.PCodeImportance, "importance", optValue(imp)},
-	}
+func (d *decoder) segmentationImportance(seg **params.Segmentation, imp **params.Importance) ([]params.RawParameter, error) {
+	return d.optional(3, []optSpec{
+		{params.PCodeSegmentation, optValue(seg)},
+		{params.PCodeImportance, optValue(imp)},
+	})
 }
 
 func optionalString(seg *params.Segmentation, imp *params.Importance, raw []params.RawParameter) string {

@@ -103,6 +103,9 @@ func (a PartyAddress) AppendBinary(b []byte) ([]byte, error) {
 		ai |= aiNationalUse
 	}
 
+	if b == nil && a.GlobalTitle != nil {
+		b = make([]byte, 0, a.MarshalLen())
+	}
 	b = append(b, ai)
 	if a.HasPointCode {
 		b = append(b, byte(a.PointCode), byte(a.PointCode>>8))
@@ -114,6 +117,22 @@ func (a PartyAddress) AppendBinary(b []byte) ([]byte, error) {
 		b = a.GlobalTitle.appendContents(b)
 	}
 	return b, nil
+}
+
+// MarshalLen returns the number of octets in the address contents, excluding
+// the length indicator (Q.713 §§3.4.1-3.4.2). It does not validate the fields.
+func (a PartyAddress) MarshalLen() int {
+	n := 1
+	if a.HasPointCode {
+		n += 2
+	}
+	if a.HasSSN {
+		n++
+	}
+	if g := a.GlobalTitle; g != nil {
+		n += g.Indicator.headerLen() + len(g.AddressInformation)
+	}
+	return n
 }
 
 // MarshalBinary returns the address contents.
@@ -290,11 +309,22 @@ type GlobalTitle struct {
 	AddressInformation []byte
 }
 
+// The one-octet length in Q.713 §2.2 must fit at least the address
+// indicator and the GT header. A point code or SSN reduces this further.
+// Figure 8 leaves numbering-plan-specific limits to the numbering plan.
+func encodeTitleDigits(gti GlobalTitleIndicator, digits string) ([]byte, bool, error) {
+	limit := 2 * (MaxVariableLength - 1 - gti.headerLen())
+	if len(digits) > limit {
+		return nil, false, fmt.Errorf("%w: %d address signals, want at most %d", ErrInvalidValue, len(digits), limit)
+	}
+	return EncodeBCD(digits)
+}
+
 // NewGlobalTitle1 returns a global title with indicator 1, the nature of
 // address indicator only, ITU-T Q.713 (03/01) §3.4.2.3.1. digits are encoded
 // as BCD address signals; see EncodeBCD.
 func NewGlobalTitle1(nai NatureOfAddressIndicator, digits string) (*GlobalTitle, error) {
-	addr, odd, err := EncodeBCD(digits)
+	addr, odd, err := encodeTitleDigits(GTINAIOnly, digits)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +337,7 @@ func NewGlobalTitle1(nai NatureOfAddressIndicator, digits string) (*GlobalTitle,
 // are encoded as BCD address signals and the encoding scheme is set to BCD
 // odd or even accordingly.
 func NewGlobalTitle3(tt uint8, np NumberingPlan, digits string) (*GlobalTitle, error) {
-	addr, odd, err := EncodeBCD(digits)
+	addr, odd, err := encodeTitleDigits(GTITTNPES, digits)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +351,7 @@ func NewGlobalTitle3(tt uint8, np NumberingPlan, digits string) (*GlobalTitle, e
 // are encoded as BCD address signals and the encoding scheme is set to BCD
 // odd or even accordingly.
 func NewGlobalTitle4(tt uint8, np NumberingPlan, nai NatureOfAddressIndicator, digits string) (*GlobalTitle, error) {
-	addr, odd, err := EncodeBCD(digits)
+	addr, odd, err := encodeTitleDigits(GTITTNPESNAI, digits)
 	if err != nil {
 		return nil, err
 	}
@@ -341,22 +371,23 @@ func bcdScheme(odd bool) EncodingScheme {
 // encoding the translation type implies (§3.4.2.3.2), indicators 3 and 4 with a
 // non-BCD encoding scheme, and the spare indicators.
 func (g *GlobalTitle) Digits() (string, error) {
-	var odd bool
-	switch g.Indicator {
-	case GTINAIOnly:
-		odd = g.OddDigits
-	case GTITTNPES, GTITTNPESNAI:
-		switch g.EncodingScheme {
-		case ESBCDOdd:
-			odd = true
-		case ESBCDEven:
-		default:
-			return "", fmt.Errorf("%w: encoding scheme %s is not BCD", ErrMalformed, g.EncodingScheme)
-		}
-	default:
-		return "", fmt.Errorf("%w: global title indicator %d does not identify a BCD address", ErrMalformed, uint8(g.Indicator))
+	odd, bcd := g.bcd()
+	if !bcd {
+		return "", fmt.Errorf("%w: global title indicator %d and encoding scheme %s do not identify a BCD address", ErrMalformed, uint8(g.Indicator), g.EncodingScheme)
 	}
 	return DecodeBCD(g.AddressInformation, odd)
+}
+
+// Q.713 §§3.4.2.3.1, 3.4.2.3.3 and 3.4.2.3.4. GTI 2 and
+// national encodings do not identify an odd/even BCD layout.
+func (g *GlobalTitle) bcd() (odd, bcd bool) {
+	switch g.Indicator {
+	case GTINAIOnly:
+		return g.OddDigits, true
+	case GTITTNPES, GTITTNPESNAI:
+		return g.EncodingScheme == ESBCDOdd, g.EncodingScheme == ESBCDOdd || g.EncodingScheme == ESBCDEven
+	}
+	return false, false
 }
 
 func (g *GlobalTitle) validate() error {
@@ -412,18 +443,22 @@ func (g *GlobalTitle) appendContents(b []byte) []byte {
 	return append(b, g.AddressInformation...)
 }
 
+func (i GlobalTitleIndicator) headerLen() int {
+	switch i {
+	case GTINAIOnly, GTITTOnly:
+		return 1
+	case GTITTNPES:
+		return 2
+	case GTITTNPESNAI:
+		return 3
+	}
+	return 0
+}
+
 // unmarshalContents decodes the global title of indicator g.Indicator from b,
 // which extends to the end of the party address.
 func (g *GlobalTitle) unmarshalContents(b []byte) error {
-	header := 0
-	switch g.Indicator {
-	case GTINAIOnly, GTITTOnly:
-		header = 1
-	case GTITTNPES:
-		header = 2
-	case GTITTNPESNAI:
-		header = 3
-	}
+	header := g.Indicator.headerLen()
 	if len(b) < header {
 		return truncated("global title")
 	}
@@ -512,7 +547,7 @@ func bcdValue(c byte) (byte, bool) {
 
 // DecodeBCD decodes BCD address signals, Figure 8/Q.713. With odd set, the
 // filler in the high nibble of the last octet is dropped without being
-// examined.
+// examined (Q.714 §3.8.3.3 item 1 a)).
 func DecodeBCD(addr []byte, odd bool) (string, error) {
 	if odd && len(addr) == 0 {
 		return "", fmt.Errorf("%w: odd number of address signals in an empty address", ErrMalformed)
