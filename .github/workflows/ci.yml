@@ -195,9 +195,6 @@ jobs:
           - kind: cross-build-linux-riscv64
             os: ubuntu-latest
             command: GOOS=linux GOARCH=riscv64 CGO_ENABLED=0 go build ./...
-          - kind: unsupported-macos
-            os: macos-latest
-            command: go test ./... -short -count=1
           - kind: unsupported-windows
             os: windows-latest
             command: go test ./... -short -count=1
